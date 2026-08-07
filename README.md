@@ -24,6 +24,7 @@ blender --background --python generate.py -- \
   --val-fraction 0.2 \
   --scale-min 0.10 \
   --scale-max 0.40 \
+  --cone-half-angle-deg 80 \
   --bg-dir bg \
   --model model/remote.glb \
   --keypoints model/keypoints_model.json \
@@ -52,7 +53,7 @@ blender --background --python visualize_model.py -- \
   --save-blend model/viz.blend
 ```
 
-The script parents RGB axis arrows and a green +Y arrow to the imported `remote`
+The script parents RGB axis arrows and a blue +Z arrow to the imported `remote`
 object origin, marks each configured keypoint, and prints local/world coordinates.
 
 ## Output layout
@@ -89,13 +90,14 @@ mask. Keypoints use the same normalization. Visibility is always `2`.
 - Blender camera is fixed at the origin with zero rotation. A Blender camera looks
   along its local **-Z** axis, so world camera forward is `(0, 0, -1)`.
 - The remote is placed in front of the camera at negative world Z.
-- Object local **+Y** (Blender green axis) is the front normal. Each sample rotates
-  the remote so local **+Y** points from the object toward the camera, then applies
-  uniform roll about local +Y. Object depth is chosen automatically so the mesh and
-  keypoints fit in frame when facing the camera.
+- Object local **+Z** is the front normal. Each sample rotates the remote so its
+  world +Z lies uniformly in a solid-angle cone toward the camera (default
+  half-angle 80°, configurable via `--cone-half-angle-deg`), enforcing
+  `dot(camera_forward, object_world_+Z) <= -cos(angle)`, then applies uniform
+  roll about local +Z.
 - Keypoints are defined in imported object-local space. They are the four corners
-  of the mesh axis-aligned bounding-box face at maximum local Y, ordered:
-  `top_left`, `top_right`, `bottom_right`, `bottom_left`, using +Z as up on that face.
+  of the mesh axis-aligned bounding-box face at maximum local Z, ordered:
+  `top_left`, `top_right`, `bottom_right`, `bottom_left`, using +Y as up.
 - `extract_keypoints.py` computes these corners from the GLB root object's local
   space (first scene root node), matching Blender's imported object coordinates.
 

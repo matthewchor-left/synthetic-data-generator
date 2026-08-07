@@ -19,7 +19,8 @@ from mathutils import Vector
 from bpy_extras.object_utils import world_to_camera_view
 
 from common import (
-    FRONT_AXIS,
+    DEFAULT_CONE_HALF_ANGLE_DEG,
+    cos_cone_half_angle_deg,
     DEFAULT_BG_DIR,
     DEFAULT_KEYPOINTS_PATH,
     DEFAULT_MODEL_PATH,
@@ -30,13 +31,13 @@ from common import (
     format_yolo_pose_label,
     list_backgrounds,
     load_keypoints,
-    orientation_toward_camera,
+    sample_orientation,
     validate_generation_args,
     write_data_yaml,
 )
 
-
-OBJECT_DISTANCE_CANDIDATES = (50.0, 100.0, 150.0, 200.0)
+CAMERA_FORWARD = (0.0, 0.0, -1.0)
+OBJECT_DISTANCE = 1.0
 MAX_PLACEMENT_ATTEMPTS = 256
 MIN_RENDER_PIXELS = 4.0
 
@@ -48,6 +49,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--val-fraction", type=float, default=0.2)
     parser.add_argument("--scale-min", type=float, default=0.10)
     parser.add_argument("--scale-max", type=float, default=0.40)
+    parser.add_argument(
+        "--cone-half-angle-deg",
+        type=float,
+        default=DEFAULT_CONE_HALF_ANGLE_DEG,
+        help="Max tilt of object +Z from camera-facing direction (degrees)",
+    )
     parser.add_argument("--bg-dir", type=Path, default=DEFAULT_BG_DIR)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL_PATH)
     parser.add_argument("--keypoints", type=Path, default=DEFAULT_KEYPOINTS_PATH)
@@ -78,7 +85,7 @@ def import_remote(model_path: Path) -> bpy.types.Object:
 
 def make_materials_unlit() -> None:
     for material in bpy.data.materials:
-        if material.node_tree is None:
+        if not material.use_nodes or material.node_tree is None:
             continue
         nodes = material.node_tree.nodes
         links = material.node_tree.links
@@ -136,14 +143,10 @@ def setup_render(scene: bpy.types.Scene, width: int, height: int) -> None:
             obj.hide_render = True
 
 
-def load_background_image(path: Path) -> bpy.types.Image | None:
-    try:
-        image = bpy.data.images.load(str(path.resolve()))
-    except RuntimeError:
-        return None
+def load_background_image(path: Path) -> bpy.types.Image:
+    image = bpy.data.images.load(str(path.resolve()))
     if image.size[0] <= 0 or image.size[1] <= 0:
-        bpy.data.images.remove(image)
-        return None
+        raise SystemExit(f"Invalid background image dimensions: {path}")
     return image
 
 
@@ -216,25 +219,30 @@ def projected_bounds(
     camera: bpy.types.Object,
     remote: bpy.types.Object,
 ) -> tuple[float, float, float, float] | None:
-    bpy.context.view_layer.update()
-    matrix = remote.matrix_world
-    min_x = math.inf
-    min_y = math.inf
-    max_x = -math.inf
-    max_y = -math.inf
-    for corner in remote.bound_box:
-        co = world_to_camera_view(scene, camera, matrix @ Vector(corner))
-        if co.z <= 0.0:
-            continue
-        x = co.x
-        y = 1.0 - co.y
-        min_x = min(min_x, x)
-        min_y = min(min_y, y)
-        max_x = max(max_x, x)
-        max_y = max(max_y, y)
-    if max_x < min_x or max_y < min_y:
-        return None
-    return (min_x, min_y, max_x, max_y)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    eval_remote = remote.evaluated_get(depsgraph)
+    mesh = eval_remote.to_mesh()
+    try:
+        matrix = eval_remote.matrix_world
+        min_x = math.inf
+        min_y = math.inf
+        max_x = -math.inf
+        max_y = -math.inf
+        for vertex in mesh.vertices:
+            co = world_to_camera_view(scene, camera, matrix @ vertex.co)
+            if co.z <= 0.0:
+                continue
+            x = co.x
+            y = 1.0 - co.y
+            min_x = min(min_x, x)
+            min_y = min(min_y, y)
+            max_x = max(max_x, x)
+            max_y = max(max_y, y)
+        if max_x < min_x or max_y < min_y:
+            return None
+        return (min_x, min_y, max_x, max_y)
+    finally:
+        eval_remote.to_mesh_clear()
 
 
 def bounds_size(bounds: tuple[float, float, float, float]) -> tuple[float, float]:
@@ -259,11 +267,10 @@ def estimate_scale(
     target_fraction: float,
     image_width: int,
     image_height: int,
-    distance: float,
 ) -> float | None:
     set_remote_transform(
         remote,
-        (0.0, 0.0, -distance),
+        (0.0, 0.0, -OBJECT_DISTANCE),
         rotation,
         1.0,
     )
@@ -278,45 +285,49 @@ def estimate_scale(
     return target_pixels / longest
 
 
-def image_plane_position(
+def center_remote(
+    scene: bpy.types.Scene,
     camera: bpy.types.Object,
+    remote: bpy.types.Object,
     target_cx: float,
     target_cy: float,
-    depth: float,
-) -> tuple[float, float, float]:
-    frame = camera.data.view_frame(scene=bpy.context.scene)
-    frame_width = abs(frame[2].x - frame[0].x)
-    frame_height = abs(frame[2].y - frame[0].y)
-    cam_x = (target_cx - 0.5) * frame_width * depth
-    cam_y = (0.5 - target_cy) * frame_height * depth
-    world = camera.matrix_world @ Vector((cam_x, cam_y, -depth))
-    return (world.x, world.y, world.z)
-
-
-def projection_margins(
-    bounds: tuple[float, float, float, float],
-    keypoints: list[tuple[float, float]],
-) -> tuple[float, float, float, float]:
-    xs = [bounds[0], bounds[2], *(point[0] for point in keypoints)]
-    ys = [bounds[1], bounds[3], *(point[1] for point in keypoints)]
-    return (
-        0.5 - min(xs),
-        max(xs) - 0.5,
-        0.5 - min(ys),
-        max(ys) - 0.5,
-    )
-
-
-def facing_camera_ok(remote: bpy.types.Object, camera: bpy.types.Object) -> bool:
-    to_camera = Vector(camera.location) - Vector(remote.location)
-    if to_camera.length_squared <= 1e-24:
+) -> bool:
+    bpy.context.view_layer.update()
+    depth = abs(remote.location.z - camera.location.z)
+    for _ in range(12):
+        bounds = projected_bounds(scene, camera, remote)
+        if bounds is None:
+            return False
+        current_cx = (bounds[0] + bounds[2]) * 0.5
+        current_cy = (bounds[1] + bounds[3]) * 0.5
+        if abs(current_cx - target_cx) < 1e-4 and abs(current_cy - target_cy) < 1e-4:
+            return True
+        frame = camera.data.view_frame(scene=scene)
+        frame_width = abs(frame[2].x - frame[0].x)
+        frame_height = abs(frame[2].y - frame[0].y)
+        delta = Vector(
+            (
+                (target_cx - current_cx) * frame_width * depth,
+                (current_cy - target_cy) * frame_height * depth,
+                0.0,
+            )
+        )
+        remote.location += camera.matrix_world.to_3x3() @ delta
+        bpy.context.view_layer.update()
+    bounds = projected_bounds(scene, camera, remote)
+    if bounds is None:
         return False
-    to_camera.normalize()
-    world_front = remote.matrix_world.to_3x3() @ Vector(FRONT_AXIS)
-    if world_front.length_squared <= 1e-24:
+    current_cx = (bounds[0] + bounds[2]) * 0.5
+    current_cy = (bounds[1] + bounds[3]) * 0.5
+    return abs(current_cx - target_cx) < 1e-3 and abs(current_cy - target_cy) < 1e-3
+
+
+def facing_constraint_ok(remote: bpy.types.Object, cos_cone: float) -> bool:
+    world_z = remote.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))
+    if world_z.length_squared <= 1e-24:
         return False
-    world_front.normalize()
-    return world_front.dot(to_camera) >= 1.0 - 1e-4
+    world_z.normalize()
+    return world_z.dot(Vector(CAMERA_FORWARD)) <= -cos_cone + 1e-6
 
 
 def projected_pixel_size(
@@ -347,58 +358,55 @@ def choose_placement(
     image_height: int,
     scale_min: float,
     scale_max: float,
+    cone_half_angle_deg: float,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float], float] | None:
+    cos_cone = cos_cone_half_angle_deg(cone_half_angle_deg)
     target_fraction = rng.uniform(scale_min, scale_max)
-    camera_pos = (camera.location.x, camera.location.y, camera.location.z)
     for _ in range(MAX_PLACEMENT_ATTEMPTS):
-        for distance in OBJECT_DISTANCE_CANDIDATES:
-            center_location = (0.0, 0.0, -distance)
-            rotation = orientation_toward_camera(center_location, camera_pos, rng)
-            scale = estimate_scale(
-                scene,
-                camera,
-                remote,
-                rotation,
-                target_fraction,
-                image_width,
-                image_height,
-                distance,
-            )
-            if scale is None or scale <= 0.0:
-                continue
-            set_remote_transform(remote, center_location, rotation, scale)
-            if not facing_camera_ok(remote, camera):
-                continue
-            bounds = projected_bounds(scene, camera, remote)
-            keypoints = project_keypoints(scene, camera, remote, keypoints_local)
-            if bounds is None or not bounds_large_enough_to_render(bounds, image_width, image_height):
-                continue
-            if not bounds_fully_inside(bounds) or not keypoints_fully_inside(keypoints):
-                continue
-            margin_left, margin_right, margin_top, margin_bottom = projection_margins(
-                bounds, keypoints
-            )
-            if (
-                margin_left >= 0.5
-                or margin_right >= 0.5
-                or margin_top >= 0.5
-                or margin_bottom >= 0.5
-            ):
-                continue
-            origin_cx = rng.uniform(margin_left, 1.0 - margin_right)
-            origin_cy = rng.uniform(margin_bottom, 1.0 - margin_top)
-            location = image_plane_position(camera, origin_cx, origin_cy, distance)
-            rotation = orientation_toward_camera(location, camera_pos, rng)
-            set_remote_transform(remote, location, rotation, scale)
-            if not facing_camera_ok(remote, camera):
-                continue
-            bounds = projected_bounds(scene, camera, remote)
-            keypoints = project_keypoints(scene, camera, remote, keypoints_local)
-            if bounds is None or not bounds_large_enough_to_render(bounds, image_width, image_height):
-                continue
-            if not bounds_fully_inside(bounds) or not keypoints_fully_inside(keypoints):
-                continue
-            return location, rotation, scale
+        rotation = sample_orientation(rng, CAMERA_FORWARD, cone_half_angle_deg)
+        scale = estimate_scale(
+            scene,
+            camera,
+            remote,
+            rotation,
+            target_fraction,
+            image_width,
+            image_height,
+        )
+        if scale is None or scale <= 0.0:
+            continue
+        set_remote_transform(
+            remote,
+            (0.0, 0.0, -OBJECT_DISTANCE),
+            rotation,
+            scale,
+        )
+        if not facing_constraint_ok(remote, cos_cone):
+            continue
+        bounds = projected_bounds(scene, camera, remote)
+        if bounds is None:
+            continue
+        width_norm, height_norm = bounds_size(bounds)
+        if not bounds_large_enough_to_render(bounds, image_width, image_height):
+            continue
+        margin_x = width_norm * 0.5
+        margin_y = height_norm * 0.5
+        if margin_x >= 1.0 or margin_y >= 1.0:
+            continue
+        center_x = rng.uniform(margin_x, 1.0 - margin_x)
+        center_y = rng.uniform(margin_y, 1.0 - margin_y)
+        if not center_remote(scene, camera, remote, center_x, center_y):
+            continue
+        if not facing_constraint_ok(remote, cos_cone):
+            continue
+        bounds = projected_bounds(scene, camera, remote)
+        keypoints = project_keypoints(scene, camera, remote, keypoints_local)
+        if bounds is None or not bounds_large_enough_to_render(bounds, image_width, image_height):
+            continue
+        if not bounds_fully_inside(bounds) or not keypoints_fully_inside(keypoints):
+            continue
+        location = tuple(remote.location)
+        return location, rotation, scale
     return None
 
 
@@ -440,6 +448,7 @@ def main(argv: list[str]) -> int:
         val_fraction=args.val_fraction,
         scale_min=args.scale_min,
         scale_max=args.scale_max,
+        cone_half_angle_deg=args.cone_half_angle_deg,
         model_path=args.model.resolve(),
         output_dir=args.output.resolve(),
         overwrite=args.overwrite,
@@ -448,6 +457,7 @@ def main(argv: list[str]) -> int:
     keypoints = load_keypoints(args.keypoints.resolve())
     keypoints_local = [tuple(item["position"]) for item in keypoints]
     rng = random.Random(args.seed)
+    cos_cone = cos_cone_half_angle_deg(args.cone_half_angle_deg)
 
     reset_scene()
     remote = import_remote(args.model.resolve())
@@ -467,18 +477,11 @@ def main(argv: list[str]) -> int:
                         path.unlink()
 
     generated = 0
-    attempts = 0
-    max_attempts = max(args.count * MAX_PLACEMENT_ATTEMPTS, MAX_PLACEMENT_ATTEMPTS)
+    index = 0
     while generated < args.count:
-        attempts += 1
-        if attempts > max_attempts:
-            raise SystemExit(
-                f"Failed to generate {args.count} samples after {max_attempts} background attempts"
-            )
+        index += 1
         bg_path = backgrounds[rng.randrange(len(backgrounds))]
         bg_image = load_background_image(bg_path)
-        if bg_image is None:
-            continue
         width, height = bg_image.size
         setup_render(scene, width, height)
         bg_pixels = image_to_rgb_pixels(bg_image)
@@ -493,26 +496,30 @@ def main(argv: list[str]) -> int:
             height,
             args.scale_min,
             args.scale_max,
+            args.cone_half_angle_deg,
         )
         bpy.data.images.remove(bg_image)
         if placement is None:
-            continue
+            raise SystemExit(
+                f"Failed to place remote fully inside frame after "
+                f"{MAX_PLACEMENT_ATTEMPTS} attempts for sample {index}"
+            )
 
         location, rotation, scale = placement
         set_remote_transform(remote, location, rotation, scale)
-        if not facing_camera_ok(remote, camera):
-            continue
+        if not facing_constraint_ok(remote, cos_cone):
+            raise SystemExit(f"Facing constraint violated for sample {index}")
         foreground = render_foreground(scene)
         mask_bbox = alpha_mask_bbox(foreground, width, height)
         if mask_bbox is None:
-            continue
+            raise SystemExit(f"Rendered sample {index} has empty alpha mask")
         x0, y0, x1, y1 = mask_bbox
         if x0 < 0.0 or y0 < 0.0 or x1 > width or y1 > height:
-            continue
+            raise SystemExit(f"Rendered alpha bbox clipped for sample {index}")
 
         keypoints_projected = project_keypoints(scene, camera, remote, keypoints_local)
         if not keypoints_fully_inside(keypoints_projected):
-            continue
+            raise SystemExit(f"Rendered keypoints clipped for sample {index}")
 
         composite = composite_rgba_over_rgb(bg_pixels, foreground, width, height)
         split = "val" if rng.random() < args.val_fraction else "train"

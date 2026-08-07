@@ -2,7 +2,7 @@
 """Visualize the remote GLB origin axes and configured keypoints in Blender.
 
 Uses the same import path and object-local coordinates as generate.py.
-Blender axis colors: X red, Y green, Z blue. The object front normal is local +Y (green).
+Blender axis colors: X red, Y green, Z blue (+Z is the blue arrow).
 
 Example:
   blender --python visualize_model.py
@@ -12,7 +12,6 @@ Example:
 from __future__ import annotations
 
 import argparse
-import math
 import sys
 from pathlib import Path
 
@@ -23,7 +22,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 import bpy
 from mathutils import Vector
 
-from common import DEFAULT_KEYPOINTS_PATH, DEFAULT_MODEL_PATH, FRONT_AXIS, load_keypoints
+from common import DEFAULT_KEYPOINTS_PATH, DEFAULT_MODEL_PATH, load_keypoints
 from generate import import_remote, make_materials_unlit, reset_scene
 
 FRONT_FACE_EDGES = ((0, 1), (1, 2), (2, 3), (3, 0))
@@ -68,7 +67,8 @@ def setup_scene_for_render() -> None:
     scene = bpy.context.scene
     if scene.world is None:
         scene.world = bpy.data.worlds.new("World")
-    background = scene.world.node_tree.nodes.get("Background") if scene.world.node_tree else None
+    scene.world.use_nodes = True
+    background = scene.world.node_tree.nodes.get("Background")
     if background is not None:
         background.inputs["Color"].default_value = (0.18, 0.18, 0.2, 1.0)
         background.inputs["Strength"].default_value = 1.0
@@ -77,8 +77,7 @@ def setup_scene_for_render() -> None:
 
 def make_emission_material(name: str, color: tuple[float, float, float, float]) -> bpy.types.Material:
     material = bpy.data.materials.new(name=name)
-    if material.node_tree is None:
-        return material
+    material.use_nodes = True
     nodes = material.node_tree.nodes
     links = material.node_tree.links
     nodes.clear()
@@ -161,17 +160,17 @@ def add_generator_camera_marker(length: float) -> bpy.types.Object:
     return marker
 
 
-def add_front_axis_arrow(remote: bpy.types.Object, length: float) -> bpy.types.Object:
+def add_plus_z_arrow(remote: bpy.types.Object, length: float) -> bpy.types.Object:
     bpy.ops.mesh.primitive_cone_add(
         radius1=length * 0.08,
         depth=length * 0.2,
         location=remote.location,
     )
     cone = bpy.context.active_object
-    cone.name = "front_axis_tip"
-    cone.data.materials.append(make_emission_material("front_axis_mat", (0.1, 0.9, 0.2, 1.0)))
+    cone.name = "plus_z_tip"
+    cone.data.materials.append(make_emission_material("plus_z_mat", (0.1, 0.4, 1.0, 1.0)))
     parent_to_remote(remote, cone)
-    set_local_location(cone, Vector((0.0, length * 0.9, 0.0)))
+    set_local_location(cone, Vector((0.0, 0.0, length * 0.9)))
 
     bpy.ops.mesh.primitive_cylinder_add(
         radius=length * 0.03,
@@ -179,13 +178,10 @@ def add_front_axis_arrow(remote: bpy.types.Object, length: float) -> bpy.types.O
         location=remote.location,
     )
     shaft = bpy.context.active_object
-    shaft.name = "front_axis_shaft"
-    shaft.rotation_euler = (math.pi * 0.5, 0.0, 0.0)
-    shaft.data.materials.append(
-        make_emission_material("front_axis_mat_shaft", (0.1, 0.9, 0.2, 1.0))
-    )
+    shaft.name = "plus_z_shaft"
+    shaft.data.materials.append(make_emission_material("plus_z_mat_shaft", (0.1, 0.4, 1.0, 1.0)))
     parent_to_remote(remote, shaft)
-    set_local_location(shaft, Vector((0.0, length * 0.4, 0.0)))
+    set_local_location(shaft, Vector((0.0, 0.0, length * 0.4)))
     return cone
 
 
@@ -219,26 +215,20 @@ def render_png(path: Path) -> None:
 
 
 def print_coordinate_report(remote: bpy.types.Object, keypoints: list[dict]) -> None:
-    world_front = remote.matrix_world.to_3x3() @ Vector(FRONT_AXIS)
+    world_z = remote.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))
     print("=== Coordinate report (matches generate.py conventions) ===")
     print(f"remote.location (world): {tuple(remote.location)}")
     print(f"remote.rotation_quaternion (w,x,y,z): {tuple(remote.rotation_quaternion)}")
-    print(f"remote local +Y in world space: {tuple(world_front)}")
+    print(f"remote local +Z in world space: {tuple(world_z)}")
     print("generator camera forward (world): (0.0, 0.0, -1.0)")
-    to_camera = -Vector(remote.location)
-    if to_camera.length_squared > 0:
-        to_camera.normalize()
-        print(
-            f"dot(to_camera, world +Y): "
-            f"{world_front.normalized().dot(to_camera):.6f}"
-        )
+    print(f"dot(camera_forward, world +Z): {world_z.normalized().dot(Vector((0.0, 0.0, -1.0))):.6f}")
     print("keypoints (object-local -> world):")
     for item in keypoints:
         local = Vector(item["position"])
         world = remote.matrix_world @ local
         print(f"  {item['name']}: local={tuple(local)} world={tuple(world)}")
-    zs = [item["position"][1] for item in keypoints]
-    print(f"all keypoints share y={zs[0]:.6f} (front face at max local Y)")
+    zs = [item["position"][2] for item in keypoints]
+    print(f"all keypoints share z={zs[0]:.6f} (front face at max local Z)")
 
 
 def main(argv: list[str]) -> int:
@@ -253,7 +243,7 @@ def main(argv: list[str]) -> int:
     marker_radius = extent * 0.03
 
     add_origin_axes(remote, axis_length)
-    add_front_axis_arrow(remote, axis_length)
+    add_plus_z_arrow(remote, axis_length)
     add_keypoint_markers(remote, keypoints, marker_radius)
     add_front_face_outline(remote, keypoints)
     add_generator_camera_marker(axis_length * 0.8)

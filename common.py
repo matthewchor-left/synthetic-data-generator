@@ -22,19 +22,14 @@ EXPECTED_KEYPOINT_NAMES = (
 )
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
+DEFAULT_CONE_HALF_ANGLE_DEG = 80.0
 
 
-def is_readable_background(path: Path) -> bool:
-    try:
-        header = path.read_bytes()[:12]
-    except OSError:
-        return False
-    suffix = path.suffix.lower()
-    if suffix in {".jpg", ".jpeg"}:
-        return header.startswith(b"\xff\xd8\xff")
-    if suffix == ".png":
-        return header.startswith(b"\x89PNG\r\n\x1a\n")
-    return False
+def cos_cone_half_angle_deg(cone_half_angle_deg: float) -> float:
+    return math.cos(math.radians(cone_half_angle_deg))
+
+
+COS_CONE = cos_cone_half_angle_deg(DEFAULT_CONE_HALF_ANGLE_DEG)
 
 
 def list_backgrounds(bg_dir: Path) -> list[Path]:
@@ -43,9 +38,7 @@ def list_backgrounds(bg_dir: Path) -> list[Path]:
     paths = sorted(
         p
         for p in bg_dir.rglob("*")
-        if p.is_file()
-        and p.suffix.lower() in IMAGE_SUFFIXES
-        and is_readable_background(p)
+        if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
     )
     if not paths:
         raise SystemExit(f"No background images found under: {bg_dir}")
@@ -118,6 +111,7 @@ def validate_generation_args(
     val_fraction: float,
     scale_min: float,
     scale_max: float,
+    cone_half_angle_deg: float,
     model_path: Path,
     output_dir: Path,
     overwrite: bool,
@@ -128,6 +122,8 @@ def validate_generation_args(
         raise SystemExit("--val-fraction must be in [0, 1)")
     if scale_min <= 0 or scale_max <= 0 or scale_min > scale_max:
         raise SystemExit("--scale-min and --scale-max must be positive with min <= max")
+    if not (0.0 < cone_half_angle_deg <= 90.0):
+        raise SystemExit("--cone-half-angle-deg must be in (0, 90]")
     if not model_path.is_file():
         raise SystemExit(f"Model file not found: {model_path}")
     if output_has_generated_data(output_dir) and not overwrite:
@@ -157,34 +153,43 @@ def cross(a: Sequence[float], b: Sequence[float]) -> tuple[float, float, float]:
     )
 
 
-FRONT_AXIS = (0.0, 1.0, 0.0)  # Blender local +Y (green arrow)
-
-
-def direction_toward_camera(
-    object_position: Sequence[float],
-    camera_position: Sequence[float],
+def sample_front_normal_toward_camera(
+    rng: random.Random,
+    camera_forward: Sequence[float],
+    cone_half_angle_deg: float = DEFAULT_CONE_HALF_ANGLE_DEG,
 ) -> tuple[float, float, float]:
-    return normalize(
-        (
-            camera_position[0] - object_position[0],
-            camera_position[1] - object_position[1],
-            camera_position[2] - object_position[2],
-        )
+    """Sample an object +Z direction inside a cone around the camera."""
+    cos_cone = cos_cone_half_angle_deg(cone_half_angle_deg)
+    axis = normalize((-camera_forward[0], -camera_forward[1], -camera_forward[2]))
+    helper = (1.0, 0.0, 0.0) if abs(axis[0]) < 0.9 else (0.0, 1.0, 0.0)
+    tangent = normalize(cross(helper, axis))
+    bitangent = normalize(cross(axis, tangent))
+    cos_theta = cos_cone + (1.0 - cos_cone) * rng.random()
+    sin_theta = math.sqrt(max(0.0, 1.0 - cos_theta * cos_theta))
+    phi = 2.0 * math.pi * rng.random()
+    direction = (
+        axis[0] * cos_theta + sin_theta * (math.cos(phi) * tangent[0] + math.sin(phi) * bitangent[0]),
+        axis[1] * cos_theta + sin_theta * (math.cos(phi) * tangent[1] + math.sin(phi) * bitangent[1]),
+        axis[2] * cos_theta + sin_theta * (math.cos(phi) * tangent[2] + math.sin(phi) * bitangent[2]),
     )
+    direction = normalize(direction)
+    if dot(camera_forward, direction) > -cos_cone + 1e-9:
+        raise RuntimeError("sampled front normal violates camera cone constraint")
+    return direction
 
 
-def rotation_from_y_to_direction(direction: Sequence[float]) -> tuple[float, float, float, float]:
-    """Quaternion mapping local +Y to direction."""
+def rotation_from_z_to_direction(direction: Sequence[float]) -> tuple[float, float, float, float]:
+    """Quaternion mapping local +Z to direction."""
     target = normalize(direction)
-    y_axis = FRONT_AXIS
-    axis = cross(y_axis, target)
+    z_axis = (0.0, 0.0, 1.0)
+    axis = cross(z_axis, target)
     axis_len = math.sqrt(dot(axis, axis))
     if axis_len <= 1e-12:
-        if target[1] >= 0.0:
+        if target[2] >= 0.0:
             return (0.0, 0.0, 0.0, 1.0)
         return (1.0, 0.0, 0.0, 0.0)
     axis = (axis[0] / axis_len, axis[1] / axis_len, axis[2] / axis_len)
-    angle = math.atan2(axis_len, dot(y_axis, target))
+    angle = math.atan2(axis_len, dot(z_axis, target))
     half = angle * 0.5
     s = math.sin(half)
     return (axis[0] * s, axis[1] * s, axis[2] * s, math.cos(half))
@@ -204,36 +209,19 @@ def quaternion_multiply(
     )
 
 
-def orientation_toward_camera(
-    object_position: Sequence[float],
-    camera_position: Sequence[float],
+def sample_orientation(
     rng: random.Random,
+    camera_forward: Sequence[float],
+    cone_half_angle_deg: float = DEFAULT_CONE_HALF_ANGLE_DEG,
 ) -> tuple[float, float, float, float]:
-    """Quaternion mapping local +Y toward the camera, with random roll about +Y."""
-    base = rotation_from_y_to_direction(
-        direction_toward_camera(object_position, camera_position)
+    front = sample_front_normal_toward_camera(
+        rng, camera_forward, cone_half_angle_deg=cone_half_angle_deg
     )
+    base = rotation_from_z_to_direction(front)
     roll = 2.0 * math.pi * rng.random()
     half = roll * 0.5
-    roll_q = (0.0, math.sin(half), 0.0, math.cos(half))
+    roll_q = (0.0, 0.0, math.sin(half), math.cos(half))
     return quaternion_multiply(base, roll_q)
-
-
-def quat_rotate_vector(
-    quat: Sequence[float],
-    vec: Sequence[float],
-) -> tuple[float, float, float]:
-    qx, qy, qz, qw = quat
-    vx, vy, vz = vec
-    ix = qw * vx + qy * vz - qz * vy
-    iy = qw * vy + qz * vx - qx * vz
-    iz = qw * vz + qx * vy - qy * vx
-    iw = -qx * vx - qy * vy - qz * vz
-    return (
-        ix * qw + iw * -qx + iy * -qz - iz * -qy,
-        iy * qw + iw * -qy + iz * -qx - ix * -qz,
-        iz * qw + iw * -qz + ix * -qy - iy * -qx,
-    )
 
 
 def alpha_mask_bbox(

@@ -11,19 +11,17 @@ import tempfile
 from pathlib import Path
 
 from common import (
-    FRONT_AXIS,
-    is_readable_background,
+    COS_CONE,
+    cos_cone_half_angle_deg,
     alpha_mask_bbox,
     bbox_to_yolo,
     composite_rgba_over_rgb,
-    direction_toward_camera,
     dot,
     format_yolo_pose_label,
     load_keypoints,
-    list_backgrounds,
-    orientation_toward_camera,
     output_has_generated_data,
-    quat_rotate_vector,
+    sample_front_normal_toward_camera,
+    sample_orientation,
     validate_generation_args,
     write_data_yaml,
 )
@@ -47,29 +45,23 @@ def check_keypoints_file() -> None:
     assert extracted == {"keypoints": keypoints}
 
 
-def check_orientation_toward_camera() -> None:
+def check_orientation_sampling() -> None:
     rng = random.Random(0)
-    camera_pos = (0.0, 0.0, 0.0)
-    for object_pos in (
-        (0.0, 0.0, -1.0),
-        (0.2, -0.1, -1.5),
-        (-0.3, 0.4, -2.0),
-    ):
-        to_camera = direction_toward_camera(object_pos, camera_pos)
-        quat = orientation_toward_camera(object_pos, camera_pos, rng)
-        world_front = quat_rotate_vector(quat, FRONT_AXIS)
-        assert dot(world_front, to_camera) >= 1.0 - 1e-5
+    camera_forward = (0.0, 0.0, -1.0)
+    for cone_deg in (80.0, 45.0):
+        cos_cone = cos_cone_half_angle_deg(cone_deg)
+        for _ in range(200):
+            front = sample_front_normal_toward_camera(
+                rng, camera_forward, cone_half_angle_deg=cone_deg
+            )
+            assert dot(camera_forward, front) <= -cos_cone + 1e-9
+            quat = sample_orientation(rng, camera_forward, cone_half_angle_deg=cone_deg)
+            assert math.isclose(sum(component * component for component in quat), 1.0, rel_tol=1e-5)
+    for _ in range(200):
+        front = sample_front_normal_toward_camera(rng, camera_forward)
+        assert dot(camera_forward, front) <= -COS_CONE + 1e-9
+        quat = sample_orientation(rng, camera_forward)
         assert math.isclose(sum(component * component for component in quat), 1.0, rel_tol=1e-5)
-
-
-def check_background_filtering() -> None:
-    assert is_readable_background(REPO_ROOT / "model" / "remote.glb") is False
-    bad = REPO_ROOT / "bg" / "winecellar" / "Img5_gif.jpg"
-    if bad.is_file():
-        assert is_readable_background(bad) is False
-    backgrounds = list_backgrounds(REPO_ROOT / "bg")
-    assert backgrounds
-    assert bad not in backgrounds
 
 
 def check_alpha_bbox_and_labels() -> None:
@@ -105,6 +97,7 @@ def check_output_safety_and_yaml() -> None:
             val_fraction=0.2,
             scale_min=0.1,
             scale_max=0.4,
+            cone_half_angle_deg=80.0,
             model_path=REPO_ROOT / "model" / "remote.glb",
             output_dir=output_dir,
             overwrite=False,
@@ -118,6 +111,7 @@ def check_output_safety_and_yaml() -> None:
                 val_fraction=0.2,
                 scale_min=0.1,
                 scale_max=0.4,
+                cone_half_angle_deg=80.0,
                 model_path=REPO_ROOT / "model" / "remote.glb",
                 output_dir=output_dir,
                 overwrite=False,
@@ -135,8 +129,7 @@ def check_output_safety_and_yaml() -> None:
 def main() -> int:
     check_syntax()
     check_keypoints_file()
-    check_orientation_toward_camera()
-    check_background_filtering()
+    check_orientation_sampling()
     check_alpha_bbox_and_labels()
     check_output_safety_and_yaml()
     print("check.py: all checks passed")
