@@ -53,7 +53,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--cone-half-angle-deg",
         type=float,
         default=DEFAULT_CONE_HALF_ANGLE_DEG,
-        help="Max tilt of object +Z from camera-facing direction (degrees)",
+        help="Max tilt of object +Y from camera-facing direction (degrees)",
     )
     parser.add_argument("--bg-dir", type=Path, default=DEFAULT_BG_DIR)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL_PATH)
@@ -323,11 +323,11 @@ def center_remote(
 
 
 def facing_constraint_ok(remote: bpy.types.Object, cos_cone: float) -> bool:
-    world_z = remote.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))
-    if world_z.length_squared <= 1e-24:
+    world_y = remote.matrix_world.to_3x3() @ Vector((0.0, 1.0, 0.0))
+    if world_y.length_squared <= 1e-24:
         return False
-    world_z.normalize()
-    return world_z.dot(Vector(CAMERA_FORWARD)) <= -cos_cone + 1e-6
+    world_y.normalize()
+    return world_y.dot(Vector(CAMERA_FORWARD)) <= -cos_cone + 1e-6
 
 
 def projected_pixel_size(

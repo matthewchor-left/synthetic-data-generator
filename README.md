@@ -53,7 +53,7 @@ blender --background --python visualize_model.py -- \
   --save-blend model/viz.blend
 ```
 
-The script parents RGB axis arrows and a blue +Z arrow to the imported `remote`
+The script parents RGB axis arrows and a green +Y arrow to the imported `remote`
 object origin, marks each configured keypoint, and prints local/world coordinates.
 
 ## Output layout
@@ -90,14 +90,15 @@ mask. Keypoints use the same normalization. Visibility is always `2`.
 - Blender camera is fixed at the origin with zero rotation. A Blender camera looks
   along its local **-Z** axis, so world camera forward is `(0, 0, -1)`.
 - The remote is placed in front of the camera at negative world Z.
-- Object local **+Z** is the front normal. Each sample rotates the remote so its
-  world +Z lies uniformly in a solid-angle cone toward the camera (default
-  half-angle 80°, configurable via `--cone-half-angle-deg`), enforcing
-  `dot(camera_forward, object_world_+Z) <= -cos(angle)`, then applies uniform
-  roll about local +Z.
+- Object local **+Y** is the front normal (Blender green axis). Each sample rotates
+  the remote so its world +Y lies uniformly in a solid-angle cone toward the camera
+  (default half-angle 80°, configurable via `--cone-half-angle-deg`), enforcing
+  `dot(camera_forward, object_world_+Y) <= -cos(angle)`, then applies uniform
+  roll about local +Y.
 - Keypoints are defined in imported object-local space. They are the four corners
-  of the mesh axis-aligned bounding-box face at maximum local Z, ordered:
-  `top_left`, `top_right`, `bottom_right`, `bottom_left`, using +Y as up.
+  of the mesh axis-aligned bounding-box face at maximum local Y, ordered:
+  `top_left`, `top_right`, `bottom_right`, `bottom_left`, using +Z as up on
+  that face.
 - `extract_keypoints.py` computes these corners from the GLB root object's local
   space (first scene root node), matching Blender's imported object coordinates.
 

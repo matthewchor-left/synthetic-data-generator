@@ -158,7 +158,7 @@ def sample_front_normal_toward_camera(
     camera_forward: Sequence[float],
     cone_half_angle_deg: float = DEFAULT_CONE_HALF_ANGLE_DEG,
 ) -> tuple[float, float, float]:
-    """Sample an object +Z direction inside a cone around the camera."""
+    """Sample an object +Y direction inside a cone around the camera."""
     cos_cone = cos_cone_half_angle_deg(cone_half_angle_deg)
     axis = normalize((-camera_forward[0], -camera_forward[1], -camera_forward[2]))
     helper = (1.0, 0.0, 0.0) if abs(axis[0]) < 0.9 else (0.0, 1.0, 0.0)
@@ -178,18 +178,18 @@ def sample_front_normal_toward_camera(
     return direction
 
 
-def rotation_from_z_to_direction(direction: Sequence[float]) -> tuple[float, float, float, float]:
-    """Quaternion mapping local +Z to direction."""
+def rotation_from_y_to_direction(direction: Sequence[float]) -> tuple[float, float, float, float]:
+    """Quaternion mapping local +Y to direction."""
     target = normalize(direction)
-    z_axis = (0.0, 0.0, 1.0)
-    axis = cross(z_axis, target)
+    y_axis = (0.0, 1.0, 0.0)
+    axis = cross(y_axis, target)
     axis_len = math.sqrt(dot(axis, axis))
     if axis_len <= 1e-12:
-        if target[2] >= 0.0:
+        if target[1] >= 0.0:
             return (0.0, 0.0, 0.0, 1.0)
         return (1.0, 0.0, 0.0, 0.0)
     axis = (axis[0] / axis_len, axis[1] / axis_len, axis[2] / axis_len)
-    angle = math.atan2(axis_len, dot(z_axis, target))
+    angle = math.atan2(axis_len, dot(y_axis, target))
     half = angle * 0.5
     s = math.sin(half)
     return (axis[0] * s, axis[1] * s, axis[2] * s, math.cos(half))
@@ -217,10 +217,10 @@ def sample_orientation(
     front = sample_front_normal_toward_camera(
         rng, camera_forward, cone_half_angle_deg=cone_half_angle_deg
     )
-    base = rotation_from_z_to_direction(front)
+    base = rotation_from_y_to_direction(front)
     roll = 2.0 * math.pi * rng.random()
     half = roll * 0.5
-    roll_q = (0.0, 0.0, math.sin(half), math.cos(half))
+    roll_q = (0.0, math.sin(half), 0.0, math.cos(half))
     return quaternion_multiply(base, roll_q)
 
 

@@ -157,12 +157,13 @@ def extract_keypoints_from_glb(model_path: Path) -> dict:
     zs = [v[2] for v in local_vertices]
     xmin, xmax = min(xs), max(xs)
     ymin, ymax = min(ys), max(ys)
-    max_z = max(zs)
+    min_z, max_z = min(zs), max(zs)
+    max_y = ymax
     positions = {
-        "top_left": [xmin, ymax, max_z],
-        "top_right": [xmax, ymax, max_z],
-        "bottom_right": [xmax, ymin, max_z],
-        "bottom_left": [xmin, ymin, max_z],
+        "top_left": [xmin, max_y, max_z],
+        "top_right": [xmax, max_y, max_z],
+        "bottom_right": [xmax, max_y, min_z],
+        "bottom_left": [xmin, max_y, min_z],
     }
     return {
         "keypoints": [
