@@ -31,12 +31,15 @@ from common import (
     format_yolo_pose_label,
     list_backgrounds,
     load_keypoints,
+    sample_light_ray_direction,
     sample_orientation,
+    rotation_from_neg_z_to_direction,
     validate_generation_args,
     write_data_yaml,
 )
 
 CAMERA_FORWARD = (0.0, 0.0, -1.0)
+SUN_NAME = "KeyLight"
 OBJECT_DISTANCE = 1.0
 MAX_PLACEMENT_ATTEMPTS = 256
 MIN_RENDER_PIXELS = 4.0
@@ -60,6 +63,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--keypoints", type=Path, default=DEFAULT_KEYPOINTS_PATH)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--light-energy-min", type=float, default=0.5)
+    parser.add_argument("--light-energy-max", type=float, default=3.0)
+    parser.add_argument("--exposure-min", type=float, default=-1.0)
+    parser.add_argument("--exposure-max", type=float, default=1.0)
+    parser.add_argument("--light-temperature-min", type=float, default=3000.0)
+    parser.add_argument("--light-temperature-max", type=float, default=7500.0)
     return parser.parse_args(argv)
 
 
@@ -80,7 +89,16 @@ def import_remote(model_path: Path) -> bpy.types.Object:
     remote = bpy.context.view_layer.objects.active
     remote.name = "remote"
     remote.select_set(False)
+    bpy.context.view_layer.update()
     return remote
+
+
+def local_mesh_extent(remote: bpy.types.Object) -> float:
+    extents = [
+        max(corner[i] for corner in remote.bound_box) - min(corner[i] for corner in remote.bound_box)
+        for i in range(3)
+    ]
+    return max(extents)
 
 
 def make_materials_unlit() -> None:
@@ -102,6 +120,42 @@ def make_materials_unlit() -> None:
             emission.inputs["Color"].default_value = base_input.default_value
         links.new(emission.outputs["Emission"], output.inputs["Surface"])
         nodes.remove(principled)
+
+
+def setup_sun_light() -> bpy.types.Object:
+    sun = bpy.data.objects.get(SUN_NAME)
+    if sun is None:
+        light_data = bpy.data.lights.new(SUN_NAME, type="SUN")
+        light_data.use_shadow = False
+        light_data.color = (1.0, 1.0, 1.0)
+        light_data.use_temperature = True
+        sun = bpy.data.objects.new(SUN_NAME, light_data)
+        bpy.context.scene.collection.objects.link(sun)
+        sun.location = (0.0, 0.0, 0.0)
+    sun.hide_render = False
+    return sun
+
+
+def apply_sample_lighting(
+    rng: random.Random,
+    scene: bpy.types.Scene,
+    sun: bpy.types.Object,
+    *,
+    light_energy_min: float,
+    light_energy_max: float,
+    exposure_min: float,
+    exposure_max: float,
+    light_temperature_min: float,
+    light_temperature_max: float,
+    cone_half_angle_deg: float,
+) -> None:
+    ray_dir = sample_light_ray_direction(rng, CAMERA_FORWARD, cone_half_angle_deg)
+    qx, qy, qz, qw = rotation_from_neg_z_to_direction(ray_dir)
+    sun.rotation_mode = "QUATERNION"
+    sun.rotation_quaternion = (qw, qx, qy, qz)
+    sun.data.energy = rng.uniform(light_energy_min, light_energy_max)
+    sun.data.temperature = rng.uniform(light_temperature_min, light_temperature_max)
+    scene.view_settings.exposure = rng.uniform(exposure_min, exposure_max)
 
 
 def setup_camera() -> bpy.types.Object:
@@ -139,7 +193,7 @@ def setup_render(scene: bpy.types.Scene, width: int, height: int) -> None:
     if scene.world is not None:
         scene.world.color = (0.0, 0.0, 0.0)
     for obj in bpy.data.objects:
-        if obj.type == "LIGHT":
+        if obj.type == "LIGHT" and obj.name != SUN_NAME:
             obj.hide_render = True
 
 
@@ -259,6 +313,23 @@ def keypoints_fully_inside(keypoints: list[tuple[float, float]]) -> bool:
     return all(0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 for x, y in keypoints)
 
 
+def projected_longest_pixels(
+    scene: bpy.types.Scene,
+    camera: bpy.types.Object,
+    remote: bpy.types.Object,
+    image_width: int,
+    image_height: int,
+) -> float | None:
+    bounds = projected_bounds(scene, camera, remote)
+    if bounds is None:
+        return None
+    width_norm, height_norm = bounds_size(bounds)
+    longest = max(width_norm * image_width, height_norm * image_height)
+    if longest <= 1e-6:
+        return None
+    return longest
+
+
 def estimate_scale(
     scene: bpy.types.Scene,
     camera: bpy.types.Object,
@@ -268,21 +339,35 @@ def estimate_scale(
     image_width: int,
     image_height: int,
 ) -> float | None:
+    target_pixels = target_fraction * min(image_width, image_height)
+    lo = 1.0 / max(local_mesh_extent(remote), 1e-6) / 1000.0
+    hi = 100.0
+    for _ in range(64):
+        mid = (lo + hi) * 0.5
+        set_remote_transform(
+            remote,
+            (0.0, 0.0, -OBJECT_DISTANCE),
+            rotation,
+            mid,
+        )
+        longest = projected_longest_pixels(scene, camera, remote, image_width, image_height)
+        if longest is None:
+            lo = mid
+            continue
+        if longest < target_pixels:
+            lo = mid
+        else:
+            hi = mid
     set_remote_transform(
         remote,
         (0.0, 0.0, -OBJECT_DISTANCE),
         rotation,
-        1.0,
+        hi,
     )
-    bounds = projected_bounds(scene, camera, remote)
-    if bounds is None:
+    longest = projected_longest_pixels(scene, camera, remote, image_width, image_height)
+    if longest is None:
         return None
-    width_norm, height_norm = bounds_size(bounds)
-    longest = max(width_norm * image_width, height_norm * image_height)
-    if longest <= 1e-6:
-        return None
-    target_pixels = target_fraction * min(image_width, image_height)
-    return target_pixels / longest
+    return hi
 
 
 def center_remote(
@@ -449,6 +534,12 @@ def main(argv: list[str]) -> int:
         scale_min=args.scale_min,
         scale_max=args.scale_max,
         cone_half_angle_deg=args.cone_half_angle_deg,
+        light_energy_min=args.light_energy_min,
+        light_energy_max=args.light_energy_max,
+        exposure_min=args.exposure_min,
+        exposure_max=args.exposure_max,
+        light_temperature_min=args.light_temperature_min,
+        light_temperature_max=args.light_temperature_max,
         model_path=args.model.resolve(),
         output_dir=args.output.resolve(),
         overwrite=args.overwrite,
@@ -461,8 +552,8 @@ def main(argv: list[str]) -> int:
 
     reset_scene()
     remote = import_remote(args.model.resolve())
-    make_materials_unlit()
     camera = setup_camera()
+    sun = setup_sun_light()
     scene = bpy.context.scene
 
     ensure_output_dirs(args.output.resolve())
@@ -509,6 +600,18 @@ def main(argv: list[str]) -> int:
         set_remote_transform(remote, location, rotation, scale)
         if not facing_constraint_ok(remote, cos_cone):
             raise SystemExit(f"Facing constraint violated for sample {index}")
+        apply_sample_lighting(
+            rng,
+            scene,
+            sun,
+            light_energy_min=args.light_energy_min,
+            light_energy_max=args.light_energy_max,
+            exposure_min=args.exposure_min,
+            exposure_max=args.exposure_max,
+            light_temperature_min=args.light_temperature_min,
+            light_temperature_max=args.light_temperature_max,
+            cone_half_angle_deg=args.cone_half_angle_deg,
+        )
         foreground = render_foreground(scene)
         mask_bbox = alpha_mask_bbox(foreground, width, height)
         if mask_bbox is None:

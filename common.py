@@ -15,10 +15,10 @@ DEFAULT_KEYPOINTS_PATH = REPO_ROOT / "model" / "keypoints_model.json"
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "output"
 
 EXPECTED_KEYPOINT_NAMES = (
-    "top_left",
-    "top_right",
-    "bottom_right",
-    "bottom_left",
+    "top",
+    "bottom",
+    "right",
+    "left",
 )
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
@@ -105,6 +105,38 @@ def output_has_generated_data(output_dir: Path) -> bool:
     return False
 
 
+def validate_lighting_args(
+    *,
+    light_energy_min: float,
+    light_energy_max: float,
+    exposure_min: float,
+    exposure_max: float,
+    light_temperature_min: float,
+    light_temperature_max: float,
+) -> None:
+    for flag, value in (
+        ("light-energy-min", light_energy_min),
+        ("light-energy-max", light_energy_max),
+        ("exposure-min", exposure_min),
+        ("exposure-max", exposure_max),
+        ("light-temperature-min", light_temperature_min),
+        ("light-temperature-max", light_temperature_max),
+    ):
+        if not math.isfinite(value):
+            raise SystemExit(f"--{flag} must be a finite number")
+    if light_energy_min < 0.0 or light_energy_max < 0.0:
+        raise SystemExit("--light-energy-min and --light-energy-max must be nonnegative")
+    if light_energy_min > light_energy_max:
+        raise SystemExit("--light-energy-min must be <= --light-energy-max")
+    if exposure_min > exposure_max:
+        raise SystemExit("--exposure-min must be <= --exposure-max")
+    if not (800.0 <= light_temperature_min <= light_temperature_max <= 20000.0):
+        raise SystemExit(
+            "--light-temperature-min and --light-temperature-max must satisfy "
+            "800 <= min <= max <= 20000"
+        )
+
+
 def validate_generation_args(
     *,
     count: int,
@@ -112,6 +144,12 @@ def validate_generation_args(
     scale_min: float,
     scale_max: float,
     cone_half_angle_deg: float,
+    light_energy_min: float,
+    light_energy_max: float,
+    exposure_min: float,
+    exposure_max: float,
+    light_temperature_min: float,
+    light_temperature_max: float,
     model_path: Path,
     output_dir: Path,
     overwrite: bool,
@@ -124,6 +162,14 @@ def validate_generation_args(
         raise SystemExit("--scale-min and --scale-max must be positive with min <= max")
     if not (0.0 < cone_half_angle_deg <= 90.0):
         raise SystemExit("--cone-half-angle-deg must be in (0, 90]")
+    validate_lighting_args(
+        light_energy_min=light_energy_min,
+        light_energy_max=light_energy_max,
+        exposure_min=exposure_min,
+        exposure_max=exposure_max,
+        light_temperature_min=light_temperature_min,
+        light_temperature_max=light_temperature_max,
+    )
     if not model_path.is_file():
         raise SystemExit(f"Model file not found: {model_path}")
     if output_has_generated_data(output_dir) and not overwrite:
@@ -153,6 +199,27 @@ def cross(a: Sequence[float], b: Sequence[float]) -> tuple[float, float, float]:
     )
 
 
+def sample_direction_in_cone(
+    rng: random.Random,
+    axis: Sequence[float],
+    cone_half_angle_deg: float,
+) -> tuple[float, float, float]:
+    cos_cone = cos_cone_half_angle_deg(cone_half_angle_deg)
+    axis_n = normalize(axis)
+    helper = (1.0, 0.0, 0.0) if abs(axis_n[0]) < 0.9 else (0.0, 1.0, 0.0)
+    tangent = normalize(cross(helper, axis_n))
+    bitangent = normalize(cross(axis_n, tangent))
+    cos_theta = cos_cone + (1.0 - cos_cone) * rng.random()
+    sin_theta = math.sqrt(max(0.0, 1.0 - cos_theta * cos_theta))
+    phi = 2.0 * math.pi * rng.random()
+    direction = (
+        axis_n[0] * cos_theta + sin_theta * (math.cos(phi) * tangent[0] + math.sin(phi) * bitangent[0]),
+        axis_n[1] * cos_theta + sin_theta * (math.cos(phi) * tangent[1] + math.sin(phi) * bitangent[1]),
+        axis_n[2] * cos_theta + sin_theta * (math.cos(phi) * tangent[2] + math.sin(phi) * bitangent[2]),
+    )
+    return normalize(direction)
+
+
 def sample_front_normal_toward_camera(
     rng: random.Random,
     camera_forward: Sequence[float],
@@ -160,39 +227,58 @@ def sample_front_normal_toward_camera(
 ) -> tuple[float, float, float]:
     """Sample an object +Y direction inside a cone around the camera."""
     cos_cone = cos_cone_half_angle_deg(cone_half_angle_deg)
-    axis = normalize((-camera_forward[0], -camera_forward[1], -camera_forward[2]))
-    helper = (1.0, 0.0, 0.0) if abs(axis[0]) < 0.9 else (0.0, 1.0, 0.0)
-    tangent = normalize(cross(helper, axis))
-    bitangent = normalize(cross(axis, tangent))
-    cos_theta = cos_cone + (1.0 - cos_cone) * rng.random()
-    sin_theta = math.sqrt(max(0.0, 1.0 - cos_theta * cos_theta))
-    phi = 2.0 * math.pi * rng.random()
-    direction = (
-        axis[0] * cos_theta + sin_theta * (math.cos(phi) * tangent[0] + math.sin(phi) * bitangent[0]),
-        axis[1] * cos_theta + sin_theta * (math.cos(phi) * tangent[1] + math.sin(phi) * bitangent[1]),
-        axis[2] * cos_theta + sin_theta * (math.cos(phi) * tangent[2] + math.sin(phi) * bitangent[2]),
+    direction = sample_direction_in_cone(
+        rng,
+        (-camera_forward[0], -camera_forward[1], -camera_forward[2]),
+        cone_half_angle_deg,
     )
-    direction = normalize(direction)
     if dot(camera_forward, direction) > -cos_cone + 1e-9:
         raise RuntimeError("sampled front normal violates camera cone constraint")
     return direction
 
 
-def rotation_from_y_to_direction(direction: Sequence[float]) -> tuple[float, float, float, float]:
-    """Quaternion mapping local +Y to direction."""
+def sample_light_ray_direction(
+    rng: random.Random,
+    camera_forward: Sequence[float],
+    cone_half_angle_deg: float = DEFAULT_CONE_HALF_ANGLE_DEG,
+) -> tuple[float, float, float]:
+    """Sample a SUN ray direction in a cone around camera_forward."""
+    cos_cone = cos_cone_half_angle_deg(cone_half_angle_deg)
+    direction = sample_direction_in_cone(rng, camera_forward, cone_half_angle_deg)
+    if dot(camera_forward, direction) < cos_cone - 1e-9:
+        raise RuntimeError("sampled light ray violates camera cone constraint")
+    return direction
+
+
+def rotation_from_axis_to_direction(
+    axis: Sequence[float],
+    direction: Sequence[float],
+) -> tuple[float, float, float, float]:
     target = normalize(direction)
-    y_axis = (0.0, 1.0, 0.0)
-    axis = cross(y_axis, target)
-    axis_len = math.sqrt(dot(axis, axis))
+    axis_n = normalize(axis)
+    rot_axis = cross(axis_n, target)
+    axis_len = math.sqrt(dot(rot_axis, rot_axis))
     if axis_len <= 1e-12:
-        if target[1] >= 0.0:
+        if dot(axis_n, target) >= 0.0:
             return (0.0, 0.0, 0.0, 1.0)
-        return (1.0, 0.0, 0.0, 0.0)
-    axis = (axis[0] / axis_len, axis[1] / axis_len, axis[2] / axis_len)
-    angle = math.atan2(axis_len, dot(y_axis, target))
+        helper = (1.0, 0.0, 0.0) if abs(axis_n[0]) < 0.9 else (0.0, 1.0, 0.0)
+        rot_axis = normalize(cross(axis_n, helper))
+        return (rot_axis[0], rot_axis[1], rot_axis[2], 0.0)
+    rot_axis = (rot_axis[0] / axis_len, rot_axis[1] / axis_len, rot_axis[2] / axis_len)
+    angle = math.atan2(axis_len, dot(axis_n, target))
     half = angle * 0.5
     s = math.sin(half)
-    return (axis[0] * s, axis[1] * s, axis[2] * s, math.cos(half))
+    return (rot_axis[0] * s, rot_axis[1] * s, rot_axis[2] * s, math.cos(half))
+
+
+def rotation_from_y_to_direction(direction: Sequence[float]) -> tuple[float, float, float, float]:
+    """Quaternion mapping local +Y to direction."""
+    return rotation_from_axis_to_direction((0.0, 1.0, 0.0), direction)
+
+
+def rotation_from_neg_z_to_direction(direction: Sequence[float]) -> tuple[float, float, float, float]:
+    """Quaternion mapping local -Z to direction (Blender SUN ray direction)."""
+    return rotation_from_axis_to_direction((0.0, 0.0, -1.0), direction)
 
 
 def quaternion_multiply(
@@ -246,7 +332,8 @@ def alpha_mask_bbox(
                 max_y = max(max_y, y)
     if max_x < 0:
         return None
-    return (min_x, min_y, max_x + 1, max_y + 1)
+    # Blender image buffers are bottom-up; YOLO/image coordinates are top-down.
+    return (min_x, height - (max_y + 1), max_x + 1, height - min_y)
 
 
 def bbox_to_yolo(

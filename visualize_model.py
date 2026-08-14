@@ -245,7 +245,7 @@ def main(argv: list[str]) -> int:
     make_materials_unlit()
     _, extent = world_center_and_extent(remote)
     axis_length = args.axis_length if args.axis_length is not None else extent * 0.35
-    marker_radius = extent * 0.03
+    marker_radius = extent * 0.003
 
     add_origin_axes(remote, axis_length)
     add_plus_y_arrow(remote, axis_length)

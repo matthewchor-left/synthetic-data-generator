@@ -1,6 +1,0 @@
-path: /Users/chorchingnam/Projects/tools/synthetic_data_generator/output-smoke
-train: images/train
-val: images/val
-names:
-  0: remote
-kpt_shape: [4, 3]
