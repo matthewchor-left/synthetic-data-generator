@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blender background synthetic dataset generator for the remote GLB."""
+"""Blender background synthetic dataset generator for the nexplayground GLB."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import math
 import random
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -19,21 +20,18 @@ from mathutils import Vector
 from bpy_extras.object_utils import world_to_camera_view
 
 from common import (
-    DEFAULT_CONE_HALF_ANGLE_DEG,
-    cos_cone_half_angle_deg,
     DEFAULT_BG_DIR,
-    DEFAULT_KEYPOINTS_PATH,
     DEFAULT_MODEL_PATH,
     DEFAULT_OUTPUT_DIR,
+    NEXPLAYGROUND_LANDMARK_NAMES,
     alpha_mask_bbox,
     bbox_to_yolo,
     composite_rgba_over_rgb,
     format_yolo_pose_label,
     list_backgrounds,
-    load_keypoints,
-    sample_light_ray_direction,
-    sample_orientation,
     rotation_from_neg_z_to_direction,
+    sample_uniform_direction,
+    sample_uniform_orientation,
     validate_generation_args,
     write_data_yaml,
 )
@@ -45,6 +43,12 @@ MAX_PLACEMENT_ATTEMPTS = 256
 MIN_RENDER_PIXELS = 4.0
 
 
+@dataclass
+class ImportedModel:
+    mesh: bpy.types.Object
+    landmarks: list[bpy.types.Object]
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--count", type=int, required=True)
@@ -52,15 +56,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--val-fraction", type=float, default=0.2)
     parser.add_argument("--scale-min", type=float, default=0.10)
     parser.add_argument("--scale-max", type=float, default=0.40)
-    parser.add_argument(
-        "--cone-half-angle-deg",
-        type=float,
-        default=DEFAULT_CONE_HALF_ANGLE_DEG,
-        help="Max tilt of object +Y from camera-facing direction (degrees)",
-    )
     parser.add_argument("--bg-dir", type=Path, default=DEFAULT_BG_DIR)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL_PATH)
-    parser.add_argument("--keypoints", type=Path, default=DEFAULT_KEYPOINTS_PATH)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--light-energy-min", type=float, default=0.5)
@@ -76,9 +73,14 @@ def reset_scene() -> None:
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
 
-def import_remote(model_path: Path) -> bpy.types.Object:
+def import_model(model_path: Path) -> ImportedModel:
     bpy.ops.import_scene.gltf(filepath=str(model_path.resolve()))
-    meshes = [obj for obj in bpy.context.selected_objects if obj.type == "MESH"]
+    imported = list(bpy.context.selected_objects)
+    landmarks = sorted(
+        (obj for obj in imported if obj.type == "EMPTY"),
+        key=lambda obj: obj.name,
+    )
+    meshes = [obj for obj in imported if obj.type == "MESH"]
     if not meshes:
         raise SystemExit(f"No mesh objects imported from: {model_path}")
     bpy.context.view_layer.objects.active = meshes[0]
@@ -86,40 +88,35 @@ def import_remote(model_path: Path) -> bpy.types.Object:
         obj.select_set(True)
     if len(meshes) > 1:
         bpy.ops.object.join()
-    remote = bpy.context.view_layer.objects.active
-    remote.name = "remote"
-    remote.select_set(False)
+    mesh = bpy.context.view_layer.objects.active
+    mesh.name = "nexplayground"
+    mesh.select_set(False)
+
+    if not landmarks:
+        raise SystemExit(f"No landmark EMPTY objects imported from: {model_path}")
+    landmark_names = [landmark.name for landmark in landmarks]
+    expected_names = list(NEXPLAYGROUND_LANDMARK_NAMES)
+    if landmark_names != expected_names:
+        raise SystemExit(
+            "Unexpected landmark EMPTY objects in "
+            f"{model_path}: expected {expected_names}, got {landmark_names}"
+        )
+    for landmark in landmarks:
+        landmark.parent = mesh
+        landmark.matrix_parent_inverse = mesh.matrix_world.inverted()
+        landmark.hide_render = True
+        landmark.hide_viewport = False
+
     bpy.context.view_layer.update()
-    return remote
+    return ImportedModel(mesh=mesh, landmarks=landmarks)
 
 
-def local_mesh_extent(remote: bpy.types.Object) -> float:
+def local_mesh_extent(mesh: bpy.types.Object) -> float:
     extents = [
-        max(corner[i] for corner in remote.bound_box) - min(corner[i] for corner in remote.bound_box)
+        max(corner[i] for corner in mesh.bound_box) - min(corner[i] for corner in mesh.bound_box)
         for i in range(3)
     ]
     return max(extents)
-
-
-def make_materials_unlit() -> None:
-    for material in bpy.data.materials:
-        if not material.use_nodes or material.node_tree is None:
-            continue
-        nodes = material.node_tree.nodes
-        links = material.node_tree.links
-        principled = nodes.get("Principled BSDF")
-        output = nodes.get("Material Output")
-        if principled is None or output is None:
-            continue
-        emission = nodes.new("ShaderNodeEmission")
-        emission.inputs["Strength"].default_value = 1.0
-        base_input = principled.inputs["Base Color"]
-        if base_input.is_linked:
-            links.new(base_input.links[0].from_socket, emission.inputs["Color"])
-        else:
-            emission.inputs["Color"].default_value = base_input.default_value
-        links.new(emission.outputs["Emission"], output.inputs["Surface"])
-        nodes.remove(principled)
 
 
 def setup_sun_light() -> bpy.types.Object:
@@ -147,9 +144,8 @@ def apply_sample_lighting(
     exposure_max: float,
     light_temperature_min: float,
     light_temperature_max: float,
-    cone_half_angle_deg: float,
 ) -> None:
-    ray_dir = sample_light_ray_direction(rng, CAMERA_FORWARD, cone_half_angle_deg)
+    ray_dir = sample_uniform_direction(rng)
     qx, qy, qz, qw = rotation_from_neg_z_to_direction(ray_dir)
     sun.rotation_mode = "QUATERNION"
     sun.rotation_quaternion = (qw, qx, qy, qz)
@@ -239,31 +235,28 @@ def render_foreground(scene: bpy.types.Scene) -> list[float]:
     return pixels[:expected]
 
 
-def set_remote_transform(
-    remote: bpy.types.Object,
+def set_subject_transform(
+    mesh: bpy.types.Object,
     location: tuple[float, float, float],
     rotation_quat: tuple[float, float, float, float],
     scale: float,
 ) -> None:
-    remote.location = location
-    remote.rotation_mode = "QUATERNION"
+    mesh.location = location
+    mesh.rotation_mode = "QUATERNION"
     qx, qy, qz, qw = rotation_quat
-    remote.rotation_quaternion = (qw, qx, qy, qz)
-    remote.scale = (scale, scale, scale)
+    mesh.rotation_quaternion = (qw, qx, qy, qz)
+    mesh.scale = (scale, scale, scale)
     bpy.context.view_layer.update()
 
 
-def project_keypoints(
+def project_landmarks(
     scene: bpy.types.Scene,
     camera: bpy.types.Object,
-    remote: bpy.types.Object,
-    keypoints_local: list[tuple[float, float, float]],
+    landmarks: list[bpy.types.Object],
 ) -> list[tuple[float, float]]:
-    matrix = remote.matrix_world
     projected: list[tuple[float, float]] = []
-    for point in keypoints_local:
-        world = matrix @ Vector(point)
-        co = world_to_camera_view(scene, camera, world)
+    for landmark in landmarks:
+        co = world_to_camera_view(scene, camera, landmark.matrix_world.translation)
         projected.append((co.x, 1.0 - co.y))
     return projected
 
@@ -271,18 +264,18 @@ def project_keypoints(
 def projected_bounds(
     scene: bpy.types.Scene,
     camera: bpy.types.Object,
-    remote: bpy.types.Object,
+    mesh: bpy.types.Object,
 ) -> tuple[float, float, float, float] | None:
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    eval_remote = remote.evaluated_get(depsgraph)
-    mesh = eval_remote.to_mesh()
+    eval_mesh = mesh.evaluated_get(depsgraph)
+    mesh_data = eval_mesh.to_mesh()
     try:
-        matrix = eval_remote.matrix_world
+        matrix = eval_mesh.matrix_world
         min_x = math.inf
         min_y = math.inf
         max_x = -math.inf
         max_y = -math.inf
-        for vertex in mesh.vertices:
+        for vertex in mesh_data.vertices:
             co = world_to_camera_view(scene, camera, matrix @ vertex.co)
             if co.z <= 0.0:
                 continue
@@ -296,7 +289,7 @@ def projected_bounds(
             return None
         return (min_x, min_y, max_x, max_y)
     finally:
-        eval_remote.to_mesh_clear()
+        eval_mesh.to_mesh_clear()
 
 
 def bounds_size(bounds: tuple[float, float, float, float]) -> tuple[float, float]:
@@ -309,18 +302,18 @@ def bounds_fully_inside(bounds: tuple[float, float, float, float]) -> bool:
     return x0 >= 0.0 and y0 >= 0.0 and x1 <= 1.0 and y1 <= 1.0
 
 
-def keypoints_fully_inside(keypoints: list[tuple[float, float]]) -> bool:
-    return all(0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 for x, y in keypoints)
+def landmarks_fully_inside(landmarks: list[tuple[float, float]]) -> bool:
+    return all(0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 for x, y in landmarks)
 
 
 def projected_longest_pixels(
     scene: bpy.types.Scene,
     camera: bpy.types.Object,
-    remote: bpy.types.Object,
+    mesh: bpy.types.Object,
     image_width: int,
     image_height: int,
 ) -> float | None:
-    bounds = projected_bounds(scene, camera, remote)
+    bounds = projected_bounds(scene, camera, mesh)
     if bounds is None:
         return None
     width_norm, height_norm = bounds_size(bounds)
@@ -333,24 +326,24 @@ def projected_longest_pixels(
 def estimate_scale(
     scene: bpy.types.Scene,
     camera: bpy.types.Object,
-    remote: bpy.types.Object,
+    mesh: bpy.types.Object,
     rotation: tuple[float, float, float, float],
     target_fraction: float,
     image_width: int,
     image_height: int,
 ) -> float | None:
     target_pixels = target_fraction * min(image_width, image_height)
-    lo = 1.0 / max(local_mesh_extent(remote), 1e-6) / 1000.0
+    lo = 1.0 / max(local_mesh_extent(mesh), 1e-6) / 1000.0
     hi = 100.0
     for _ in range(64):
         mid = (lo + hi) * 0.5
-        set_remote_transform(
-            remote,
+        set_subject_transform(
+            mesh,
             (0.0, 0.0, -OBJECT_DISTANCE),
             rotation,
             mid,
         )
-        longest = projected_longest_pixels(scene, camera, remote, image_width, image_height)
+        longest = projected_longest_pixels(scene, camera, mesh, image_width, image_height)
         if longest is None:
             lo = mid
             continue
@@ -358,29 +351,29 @@ def estimate_scale(
             lo = mid
         else:
             hi = mid
-    set_remote_transform(
-        remote,
+    set_subject_transform(
+        mesh,
         (0.0, 0.0, -OBJECT_DISTANCE),
         rotation,
         hi,
     )
-    longest = projected_longest_pixels(scene, camera, remote, image_width, image_height)
+    longest = projected_longest_pixels(scene, camera, mesh, image_width, image_height)
     if longest is None:
         return None
     return hi
 
 
-def center_remote(
+def center_subject(
     scene: bpy.types.Scene,
     camera: bpy.types.Object,
-    remote: bpy.types.Object,
+    mesh: bpy.types.Object,
     target_cx: float,
     target_cy: float,
 ) -> bool:
     bpy.context.view_layer.update()
-    depth = abs(remote.location.z - camera.location.z)
+    depth = abs(mesh.location.z - camera.location.z)
     for _ in range(12):
-        bounds = projected_bounds(scene, camera, remote)
+        bounds = projected_bounds(scene, camera, mesh)
         if bounds is None:
             return False
         current_cx = (bounds[0] + bounds[2]) * 0.5
@@ -397,22 +390,14 @@ def center_remote(
                 0.0,
             )
         )
-        remote.location += camera.matrix_world.to_3x3() @ delta
+        mesh.location += camera.matrix_world.to_3x3() @ delta
         bpy.context.view_layer.update()
-    bounds = projected_bounds(scene, camera, remote)
+    bounds = projected_bounds(scene, camera, mesh)
     if bounds is None:
         return False
     current_cx = (bounds[0] + bounds[2]) * 0.5
     current_cy = (bounds[1] + bounds[3]) * 0.5
     return abs(current_cx - target_cx) < 1e-3 and abs(current_cy - target_cy) < 1e-3
-
-
-def facing_constraint_ok(remote: bpy.types.Object, cos_cone: float) -> bool:
-    world_y = remote.matrix_world.to_3x3() @ Vector((0.0, 1.0, 0.0))
-    if world_y.length_squared <= 1e-24:
-        return False
-    world_y.normalize()
-    return world_y.dot(Vector(CAMERA_FORWARD)) <= -cos_cone + 1e-6
 
 
 def projected_pixel_size(
@@ -437,22 +422,20 @@ def choose_placement(
     rng: random.Random,
     scene: bpy.types.Scene,
     camera: bpy.types.Object,
-    remote: bpy.types.Object,
-    keypoints_local: list[tuple[float, float, float]],
+    mesh: bpy.types.Object,
+    landmarks: list[bpy.types.Object],
     image_width: int,
     image_height: int,
     scale_min: float,
     scale_max: float,
-    cone_half_angle_deg: float,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float], float] | None:
-    cos_cone = cos_cone_half_angle_deg(cone_half_angle_deg)
     target_fraction = rng.uniform(scale_min, scale_max)
     for _ in range(MAX_PLACEMENT_ATTEMPTS):
-        rotation = sample_orientation(rng, CAMERA_FORWARD, cone_half_angle_deg)
+        rotation = sample_uniform_orientation(rng)
         scale = estimate_scale(
             scene,
             camera,
-            remote,
+            mesh,
             rotation,
             target_fraction,
             image_width,
@@ -460,15 +443,13 @@ def choose_placement(
         )
         if scale is None or scale <= 0.0:
             continue
-        set_remote_transform(
-            remote,
+        set_subject_transform(
+            mesh,
             (0.0, 0.0, -OBJECT_DISTANCE),
             rotation,
             scale,
         )
-        if not facing_constraint_ok(remote, cos_cone):
-            continue
-        bounds = projected_bounds(scene, camera, remote)
+        bounds = projected_bounds(scene, camera, mesh)
         if bounds is None:
             continue
         width_norm, height_norm = bounds_size(bounds)
@@ -480,17 +461,15 @@ def choose_placement(
             continue
         center_x = rng.uniform(margin_x, 1.0 - margin_x)
         center_y = rng.uniform(margin_y, 1.0 - margin_y)
-        if not center_remote(scene, camera, remote, center_x, center_y):
+        if not center_subject(scene, camera, mesh, center_x, center_y):
             continue
-        if not facing_constraint_ok(remote, cos_cone):
-            continue
-        bounds = projected_bounds(scene, camera, remote)
-        keypoints = project_keypoints(scene, camera, remote, keypoints_local)
+        bounds = projected_bounds(scene, camera, mesh)
+        projected = project_landmarks(scene, camera, landmarks)
         if bounds is None or not bounds_large_enough_to_render(bounds, image_width, image_height):
             continue
-        if not bounds_fully_inside(bounds) or not keypoints_fully_inside(keypoints):
+        if not bounds_fully_inside(bounds) or not landmarks_fully_inside(projected):
             continue
-        location = tuple(remote.location)
+        location = tuple(mesh.location)
         return location, rotation, scale
     return None
 
@@ -533,7 +512,6 @@ def main(argv: list[str]) -> int:
         val_fraction=args.val_fraction,
         scale_min=args.scale_min,
         scale_max=args.scale_max,
-        cone_half_angle_deg=args.cone_half_angle_deg,
         light_energy_min=args.light_energy_min,
         light_energy_max=args.light_energy_max,
         exposure_min=args.exposure_min,
@@ -545,13 +523,12 @@ def main(argv: list[str]) -> int:
         overwrite=args.overwrite,
     )
     backgrounds = list_backgrounds(args.bg_dir.resolve())
-    keypoints = load_keypoints(args.keypoints.resolve())
-    keypoints_local = [tuple(item["position"]) for item in keypoints]
     rng = random.Random(args.seed)
-    cos_cone = cos_cone_half_angle_deg(args.cone_half_angle_deg)
 
     reset_scene()
-    remote = import_remote(args.model.resolve())
+    imported = import_model(args.model.resolve())
+    mesh = imported.mesh
+    landmarks = imported.landmarks
     camera = setup_camera()
     sun = setup_sun_light()
     scene = bpy.context.scene
@@ -581,25 +558,22 @@ def main(argv: list[str]) -> int:
             rng,
             scene,
             camera,
-            remote,
-            keypoints_local,
+            mesh,
+            landmarks,
             width,
             height,
             args.scale_min,
             args.scale_max,
-            args.cone_half_angle_deg,
         )
         bpy.data.images.remove(bg_image)
         if placement is None:
             raise SystemExit(
-                f"Failed to place remote fully inside frame after "
+                f"Failed to place nexplayground fully inside frame after "
                 f"{MAX_PLACEMENT_ATTEMPTS} attempts for sample {index}"
             )
 
         location, rotation, scale = placement
-        set_remote_transform(remote, location, rotation, scale)
-        if not facing_constraint_ok(remote, cos_cone):
-            raise SystemExit(f"Facing constraint violated for sample {index}")
+        set_subject_transform(mesh, location, rotation, scale)
         apply_sample_lighting(
             rng,
             scene,
@@ -610,7 +584,6 @@ def main(argv: list[str]) -> int:
             exposure_max=args.exposure_max,
             light_temperature_min=args.light_temperature_min,
             light_temperature_max=args.light_temperature_max,
-            cone_half_angle_deg=args.cone_half_angle_deg,
         )
         foreground = render_foreground(scene)
         mask_bbox = alpha_mask_bbox(foreground, width, height)
@@ -620,9 +593,9 @@ def main(argv: list[str]) -> int:
         if x0 < 0.0 or y0 < 0.0 or x1 > width or y1 > height:
             raise SystemExit(f"Rendered alpha bbox clipped for sample {index}")
 
-        keypoints_projected = project_keypoints(scene, camera, remote, keypoints_local)
-        if not keypoints_fully_inside(keypoints_projected):
-            raise SystemExit(f"Rendered keypoints clipped for sample {index}")
+        landmarks_projected = project_landmarks(scene, camera, landmarks)
+        if not landmarks_fully_inside(landmarks_projected):
+            raise SystemExit(f"Rendered landmarks clipped for sample {index}")
 
         composite = composite_rgba_over_rgb(bg_pixels, foreground, width, height)
         split = "val" if rng.random() < args.val_fraction else "train"
@@ -635,12 +608,12 @@ def main(argv: list[str]) -> int:
         label = format_yolo_pose_label(
             0,
             bbox_norm,
-            [(x, y, 2) for x, y in keypoints_projected],
+            [(x, y, 2) for x, y in landmarks_projected],
         )
         label_path.write_text(label + "\n", encoding="utf-8")
         generated += 1
 
-    write_data_yaml(args.output.resolve(), len(keypoints))
+    write_data_yaml(args.output.resolve(), len(landmarks))
     print(f"Generated {generated} samples in {args.output.resolve()}")
     return 0
 

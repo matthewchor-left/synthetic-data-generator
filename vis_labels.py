@@ -16,7 +16,7 @@ import html
 import json
 from pathlib import Path
 
-from common import DEFAULT_KEYPOINTS_PATH
+from common import NEXPLAYGROUND_LANDMARK_NAMES
 
 try:
     from PIL import Image, ImageDraw
@@ -45,20 +45,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--images", type=Path, default=None)
     parser.add_argument("--labels", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
-    parser.add_argument(
-        "--keypoints",
-        type=Path,
-        default=DEFAULT_KEYPOINTS_PATH,
-        help="Used only for keypoint names in overlays",
-    )
     parser.add_argument("--split", choices=("train", "val", "both"), default="both")
     parser.add_argument("--limit", type=int, default=None)
     return parser.parse_args(argv)
-
-
-def load_keypoint_names(path: Path) -> list[str]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return [item["name"] for item in data["keypoints"]]
 
 
 def parse_yolo_pose_line(line: str) -> tuple[tuple[float, float, float, float], list[tuple[float, float, int]]]:
@@ -113,7 +102,7 @@ def vis_png(
             px = kx * width
             py = ky * height
             color = rgb_colors[index % len(rgb_colors)]
-            radius = 5
+            radius = 1
             draw.ellipse(
                 (px - radius, py - radius, px + radius, py + radius),
                 fill=color,
@@ -239,7 +228,7 @@ def run_split(
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    names = load_keypoint_names(args.keypoints.resolve())
+    names = list(NEXPLAYGROUND_LANDMARK_NAMES)
     use_png = Image is not None
     if not use_png:
         print("Pillow not installed; writing HTML previews instead (pip install pillow for PNG output)")

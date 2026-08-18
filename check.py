@@ -11,19 +11,17 @@ import tempfile
 from pathlib import Path
 
 from common import (
-    COS_CONE,
-    cos_cone_half_angle_deg,
+    NEXPLAYGROUND_CLASS_NAME,
+    NEXPLAYGROUND_LANDMARK_NAMES,
     alpha_mask_bbox,
     bbox_to_yolo,
     composite_rgba_over_rgb,
-    dot,
     format_yolo_pose_label,
-    load_keypoints,
+    load_landmark_names_from_glb,
     output_has_generated_data,
     rotation_from_neg_z_to_direction,
-    sample_front_normal_toward_camera,
-    sample_light_ray_direction,
-    sample_orientation,
+    sample_uniform_direction,
+    sample_uniform_orientation,
     validate_generation_args,
     validate_lighting_args,
     write_data_yaml,
@@ -33,33 +31,27 @@ REPO_ROOT = Path(__file__).resolve().parent
 
 def check_syntax() -> None:
     py_compile.compile(REPO_ROOT / "common.py", doraise=True)
-    py_compile.compile(REPO_ROOT / "extract_keypoints.py", doraise=True)
     py_compile.compile(REPO_ROOT / "generate.py", doraise=True)
+    py_compile.compile(REPO_ROOT / "vis_labels.py", doraise=True)
 
 
-def check_keypoints_file() -> None:
-    keypoints_path = REPO_ROOT / "model" / "keypoints_model.json"
-    keypoints = load_keypoints(keypoints_path)
-    assert len(keypoints) == 4
+def check_landmarks_from_glb() -> None:
+    model_path = REPO_ROOT / "model" / "nexplayground.glb"
+    names = load_landmark_names_from_glb(model_path)
+    assert names == list(NEXPLAYGROUND_LANDMARK_NAMES)
+    assert len(names) == 17
 
 
-def check_orientation_sampling() -> None:
+def check_uniform_sampling() -> None:
     rng = random.Random(0)
-    camera_forward = (0.0, 0.0, -1.0)
-    for cone_deg in (80.0, 45.0):
-        cos_cone = cos_cone_half_angle_deg(cone_deg)
-        for _ in range(200):
-            front = sample_front_normal_toward_camera(
-                rng, camera_forward, cone_half_angle_deg=cone_deg
-            )
-            assert dot(camera_forward, front) <= -cos_cone + 1e-9
-            quat = sample_orientation(rng, camera_forward, cone_half_angle_deg=cone_deg)
-            assert math.isclose(sum(component * component for component in quat), 1.0, rel_tol=1e-5)
     for _ in range(200):
-        front = sample_front_normal_toward_camera(rng, camera_forward)
-        assert dot(camera_forward, front) <= -COS_CONE + 1e-9
-        quat = sample_orientation(rng, camera_forward)
+        direction = sample_uniform_direction(rng)
+        length = math.sqrt(sum(component * component for component in direction))
+        assert math.isclose(length, 1.0, rel_tol=1e-5)
+        quat = sample_uniform_orientation(rng)
         assert math.isclose(sum(component * component for component in quat), 1.0, rel_tol=1e-5)
+        ray_quat = rotation_from_neg_z_to_direction(direction)
+        assert math.isclose(sum(component * component for component in ray_quat), 1.0, rel_tol=1e-5)
 
 
 def check_alpha_bbox_and_labels() -> None:
@@ -88,16 +80,6 @@ def check_alpha_bbox_and_labels() -> None:
 
 
 def check_lighting_sampling_and_validation() -> None:
-    rng = random.Random(1)
-    camera_forward = (0.0, 0.0, -1.0)
-    for cone_deg in (80.0, 45.0):
-        cos_cone = cos_cone_half_angle_deg(cone_deg)
-        for _ in range(200):
-            ray = sample_light_ray_direction(rng, camera_forward, cone_half_angle_deg=cone_deg)
-            assert dot(camera_forward, ray) >= cos_cone - 1e-9
-            quat = rotation_from_neg_z_to_direction(ray)
-            assert math.isclose(sum(component * component for component in quat), 1.0, rel_tol=1e-5)
-
     validate_lighting_args(
         light_energy_min=0.5,
         light_energy_max=3.0,
@@ -179,14 +161,13 @@ def check_output_safety_and_yaml() -> None:
             val_fraction=0.2,
             scale_min=0.1,
             scale_max=0.4,
-            cone_half_angle_deg=80.0,
             light_energy_min=0.5,
             light_energy_max=3.0,
             exposure_min=-1.0,
             exposure_max=1.0,
             light_temperature_min=3000.0,
             light_temperature_max=7500.0,
-            model_path=REPO_ROOT / "model" / "remote.glb",
+            model_path=REPO_ROOT / "model" / "nexplayground.glb",
             output_dir=output_dir,
             overwrite=False,
         )
@@ -199,14 +180,13 @@ def check_output_safety_and_yaml() -> None:
                 val_fraction=0.2,
                 scale_min=0.1,
                 scale_max=0.4,
-                cone_half_angle_deg=80.0,
                 light_energy_min=0.5,
                 light_energy_max=3.0,
                 exposure_min=-1.0,
                 exposure_max=1.0,
                 light_temperature_min=3000.0,
                 light_temperature_max=7500.0,
-                model_path=REPO_ROOT / "model" / "remote.glb",
+                model_path=REPO_ROOT / "model" / "nexplayground.glb",
                 output_dir=output_dir,
                 overwrite=False,
             )
@@ -214,16 +194,17 @@ def check_output_safety_and_yaml() -> None:
             pass
         else:
             raise AssertionError("expected overwrite guard to fail")
-        write_data_yaml(output_dir, 4)
+        write_data_yaml(output_dir, len(NEXPLAYGROUND_LANDMARK_NAMES))
         yaml_text = (output_dir / "data.yaml").read_text(encoding="utf-8")
         assert "names:" in yaml_text
-        assert "kpt_shape: [4, 3]" in yaml_text
+        assert f"0: {NEXPLAYGROUND_CLASS_NAME}" in yaml_text
+        assert f"kpt_shape: [{len(NEXPLAYGROUND_LANDMARK_NAMES)}, 3]" in yaml_text
 
 
 def main() -> int:
     check_syntax()
-    check_keypoints_file()
-    check_orientation_sampling()
+    check_landmarks_from_glb()
+    check_uniform_sampling()
     check_lighting_sampling_and_validation()
     check_alpha_bbox_and_labels()
     check_output_safety_and_yaml()

@@ -5,31 +5,62 @@ from __future__ import annotations
 import json
 import math
 import random
+import struct
 from pathlib import Path
 from typing import Iterable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_BG_DIR = REPO_ROOT / "bg"
-DEFAULT_MODEL_PATH = REPO_ROOT / "model" / "remote.glb"
-DEFAULT_KEYPOINTS_PATH = REPO_ROOT / "model" / "keypoints_model.json"
+DEFAULT_MODEL_PATH = REPO_ROOT / "model" / "nexplayground.glb"
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "output"
+NEXPLAYGROUND_CLASS_NAME = "nexplayground"
 
-EXPECTED_KEYPOINT_NAMES = (
-    "top",
-    "bottom",
-    "right",
-    "left",
+NEXPLAYGROUND_LANDMARK_NAMES = (
+    "back-center",
+    "back-left-center",
+    "back-right-center",
+    "front-center",
+    "front-left-center",
+    "front-right-center",
+    "left-center",
+    "right-center",
+    "top-back-center",
+    "top-back-left",
+    "top-back-right",
+    "top-center",
+    "top-front-center",
+    "top-front-left",
+    "top-front-right",
+    "top-left-center",
+    "top-right-center",
 )
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
-DEFAULT_CONE_HALF_ANGLE_DEG = 80.0
 
 
-def cos_cone_half_angle_deg(cone_half_angle_deg: float) -> float:
-    return math.cos(math.radians(cone_half_angle_deg))
-
-
-COS_CONE = cos_cone_half_angle_deg(DEFAULT_CONE_HALF_ANGLE_DEG)
+def load_landmark_names_from_glb(path: Path) -> list[str]:
+    if not path.is_file():
+        raise SystemExit(f"Model file not found: {path}")
+    raw = path.read_bytes()
+    if len(raw) < 20 or raw[:4] != b"glTF":
+        raise SystemExit(f"Invalid GLB header: {path}")
+    json_length = struct.unpack_from("<I", raw, 12)[0]
+    json_start = 20
+    json_end = json_start + json_length
+    try:
+        gltf = json.loads(raw[json_start:json_end])
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid GLB JSON chunk in {path}: {exc}") from exc
+    names: list[str] = []
+    for node in gltf.get("nodes", []):
+        if not isinstance(node, dict):
+            continue
+        if any(key in node for key in ("mesh", "camera", "skin")):
+            continue
+        name = node.get("name")
+        if isinstance(name, str) and name:
+            names.append(name)
+    return sorted(names)
 
 
 def list_backgrounds(bg_dir: Path) -> list[Path]:
@@ -43,50 +74,6 @@ def list_backgrounds(bg_dir: Path) -> list[Path]:
     if not paths:
         raise SystemExit(f"No background images found under: {bg_dir}")
     return paths
-
-
-def load_keypoints(path: Path) -> list[dict]:
-    if not path.is_file():
-        raise SystemExit(f"Keypoint config not found: {path}")
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"Invalid JSON in keypoint config {path}: {exc}") from exc
-    if not isinstance(data, dict) or "keypoints" not in data:
-        raise SystemExit(
-            f"Keypoint config must be an object with a 'keypoints' list: {path}"
-        )
-    keypoints = data["keypoints"]
-    if not isinstance(keypoints, list) or not keypoints:
-        raise SystemExit(f"Keypoint config 'keypoints' must be a non-empty list: {path}")
-    names: list[str] = []
-    positions: list[tuple[float, float, float]] = []
-    for index, item in enumerate(keypoints):
-        if not isinstance(item, dict):
-            raise SystemExit(f"Keypoint #{index} must be an object in {path}")
-        name = item.get("name")
-        position = item.get("position")
-        if not isinstance(name, str) or not name:
-            raise SystemExit(f"Keypoint #{index} needs a non-empty string name in {path}")
-        if (
-            not isinstance(position, list)
-            or len(position) != 3
-            or not all(isinstance(v, (int, float)) for v in position)
-        ):
-            raise SystemExit(
-                f"Keypoint '{name}' position must be a length-3 numeric list in {path}"
-            )
-        names.append(name)
-        positions.append((float(position[0]), float(position[1]), float(position[2])))
-    if names != list(EXPECTED_KEYPOINT_NAMES):
-        raise SystemExit(
-            "Keypoint names must appear in order "
-            f"{list(EXPECTED_KEYPOINT_NAMES)}; got {names} in {path}"
-        )
-    return [
-        {"name": name, "position": [x, y, z]}
-        for name, (x, y, z) in zip(names, positions, strict=True)
-    ]
 
 
 def output_has_generated_data(output_dir: Path) -> bool:
@@ -143,7 +130,6 @@ def validate_generation_args(
     val_fraction: float,
     scale_min: float,
     scale_max: float,
-    cone_half_angle_deg: float,
     light_energy_min: float,
     light_energy_max: float,
     exposure_min: float,
@@ -160,8 +146,6 @@ def validate_generation_args(
         raise SystemExit("--val-fraction must be in [0, 1)")
     if scale_min <= 0 or scale_max <= 0 or scale_min > scale_max:
         raise SystemExit("--scale-min and --scale-max must be positive with min <= max")
-    if not (0.0 < cone_half_angle_deg <= 90.0):
-        raise SystemExit("--cone-half-angle-deg must be in (0, 90]")
     validate_lighting_args(
         light_energy_min=light_energy_min,
         light_energy_max=light_energy_max,
@@ -199,55 +183,25 @@ def cross(a: Sequence[float], b: Sequence[float]) -> tuple[float, float, float]:
     )
 
 
-def sample_direction_in_cone(
-    rng: random.Random,
-    axis: Sequence[float],
-    cone_half_angle_deg: float,
-) -> tuple[float, float, float]:
-    cos_cone = cos_cone_half_angle_deg(cone_half_angle_deg)
-    axis_n = normalize(axis)
-    helper = (1.0, 0.0, 0.0) if abs(axis_n[0]) < 0.9 else (0.0, 1.0, 0.0)
-    tangent = normalize(cross(helper, axis_n))
-    bitangent = normalize(cross(axis_n, tangent))
-    cos_theta = cos_cone + (1.0 - cos_cone) * rng.random()
-    sin_theta = math.sqrt(max(0.0, 1.0 - cos_theta * cos_theta))
-    phi = 2.0 * math.pi * rng.random()
-    direction = (
-        axis_n[0] * cos_theta + sin_theta * (math.cos(phi) * tangent[0] + math.sin(phi) * bitangent[0]),
-        axis_n[1] * cos_theta + sin_theta * (math.cos(phi) * tangent[1] + math.sin(phi) * bitangent[1]),
-        axis_n[2] * cos_theta + sin_theta * (math.cos(phi) * tangent[2] + math.sin(phi) * bitangent[2]),
+def sample_uniform_direction(rng: random.Random) -> tuple[float, float, float]:
+    """Sample a unit direction uniformly on the sphere."""
+    z = 2.0 * rng.random() - 1.0
+    t = 2.0 * math.pi * rng.random()
+    radius = math.sqrt(max(0.0, 1.0 - z * z))
+    return (radius * math.cos(t), radius * math.sin(t), z)
+
+
+def sample_uniform_orientation(rng: random.Random) -> tuple[float, float, float, float]:
+    """Sample a unit quaternion uniformly on SO(3) (Shoemake's method)."""
+    u1, u2, u3 = rng.random(), rng.random(), rng.random()
+    sqrt_u1 = math.sqrt(u1)
+    sqrt_1_minus_u1 = math.sqrt(1.0 - u1)
+    return (
+        sqrt_1_minus_u1 * math.sin(2.0 * math.pi * u2),
+        sqrt_1_minus_u1 * math.cos(2.0 * math.pi * u2),
+        sqrt_u1 * math.sin(2.0 * math.pi * u3),
+        sqrt_u1 * math.cos(2.0 * math.pi * u3),
     )
-    return normalize(direction)
-
-
-def sample_front_normal_toward_camera(
-    rng: random.Random,
-    camera_forward: Sequence[float],
-    cone_half_angle_deg: float = DEFAULT_CONE_HALF_ANGLE_DEG,
-) -> tuple[float, float, float]:
-    """Sample an object +Y direction inside a cone around the camera."""
-    cos_cone = cos_cone_half_angle_deg(cone_half_angle_deg)
-    direction = sample_direction_in_cone(
-        rng,
-        (-camera_forward[0], -camera_forward[1], -camera_forward[2]),
-        cone_half_angle_deg,
-    )
-    if dot(camera_forward, direction) > -cos_cone + 1e-9:
-        raise RuntimeError("sampled front normal violates camera cone constraint")
-    return direction
-
-
-def sample_light_ray_direction(
-    rng: random.Random,
-    camera_forward: Sequence[float],
-    cone_half_angle_deg: float = DEFAULT_CONE_HALF_ANGLE_DEG,
-) -> tuple[float, float, float]:
-    """Sample a SUN ray direction in a cone around camera_forward."""
-    cos_cone = cos_cone_half_angle_deg(cone_half_angle_deg)
-    direction = sample_direction_in_cone(rng, camera_forward, cone_half_angle_deg)
-    if dot(camera_forward, direction) < cos_cone - 1e-9:
-        raise RuntimeError("sampled light ray violates camera cone constraint")
-    return direction
 
 
 def rotation_from_axis_to_direction(
@@ -271,43 +225,9 @@ def rotation_from_axis_to_direction(
     return (rot_axis[0] * s, rot_axis[1] * s, rot_axis[2] * s, math.cos(half))
 
 
-def rotation_from_y_to_direction(direction: Sequence[float]) -> tuple[float, float, float, float]:
-    """Quaternion mapping local +Y to direction."""
-    return rotation_from_axis_to_direction((0.0, 1.0, 0.0), direction)
-
-
 def rotation_from_neg_z_to_direction(direction: Sequence[float]) -> tuple[float, float, float, float]:
     """Quaternion mapping local -Z to direction (Blender SUN ray direction)."""
     return rotation_from_axis_to_direction((0.0, 0.0, -1.0), direction)
-
-
-def quaternion_multiply(
-    a: Sequence[float],
-    b: Sequence[float],
-) -> tuple[float, float, float, float]:
-    ax, ay, az, aw = a
-    bx, by, bz, bw = b
-    return (
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    )
-
-
-def sample_orientation(
-    rng: random.Random,
-    camera_forward: Sequence[float],
-    cone_half_angle_deg: float = DEFAULT_CONE_HALF_ANGLE_DEG,
-) -> tuple[float, float, float, float]:
-    front = sample_front_normal_toward_camera(
-        rng, camera_forward, cone_half_angle_deg=cone_half_angle_deg
-    )
-    base = rotation_from_y_to_direction(front)
-    roll = 2.0 * math.pi * rng.random()
-    half = roll * 0.5
-    roll_q = (0.0, math.sin(half), 0.0, math.cos(half))
-    return quaternion_multiply(base, roll_q)
 
 
 def alpha_mask_bbox(
@@ -372,7 +292,7 @@ def write_data_yaml(output_dir: Path, keypoint_count: int) -> None:
         "train: images/train",
         "val: images/val",
         "names:",
-        "  0: remote",
+        f"  0: {NEXPLAYGROUND_CLASS_NAME}",
         f"kpt_shape: [{keypoint_count}, 3]",
     ]
     yaml_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
