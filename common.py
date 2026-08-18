@@ -322,3 +322,18 @@ def composite_rgba_over_rgb(
             ]
         )
     return out
+
+
+def mix_rgba(
+    a: Sequence[float],
+    b: Sequence[float],
+    width: int,
+    height: int,
+    *,
+    fraction: float = 0.5,
+) -> list[float]:
+    expected = width * height * 4
+    if len(a) != expected or len(b) != expected:
+        raise ValueError("rgba buffers have unexpected length")
+    inv = 1.0 - fraction
+    return [a[i] * fraction + b[i] * inv for i in range(expected)]

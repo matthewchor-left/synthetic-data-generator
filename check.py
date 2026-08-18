@@ -17,6 +17,7 @@ from common import (
     bbox_to_yolo,
     composite_rgba_over_rgb,
     format_yolo_pose_label,
+    mix_rgba,
     load_landmark_names_from_glb,
     output_has_generated_data,
     rotation_from_neg_z_to_direction,
@@ -77,6 +78,16 @@ def check_alpha_bbox_and_labels() -> None:
     composite = composite_rgba_over_rgb(background, rgba, 2, 2)
     assert len(composite) == 12
     assert composite[3] == 1.0
+
+    mixed = mix_rgba(rgba, rgba, 2, 2)
+    assert mixed == rgba
+    half = mix_rgba(
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        2,
+        2,
+    )
+    assert math.isclose(half[0], 0.5) and math.isclose(half[2], 0.5) and math.isclose(half[3], 1.0)
 
 
 def check_lighting_sampling_and_validation() -> None:

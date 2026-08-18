@@ -1,5 +1,21 @@
-bg/
+# Generated datasets
 output/
+output-*/
+
+# Large local assets (backgrounds, GLB, debug renders)
+bg/
 model/
 *.jpg
+*.jpeg
 *.png
+*.html
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# OS / editor
+.DS_Store

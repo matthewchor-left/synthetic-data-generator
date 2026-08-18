@@ -88,7 +88,48 @@ Each label line is:
 ```
 
 BBox values are normalized to image width/height and come from the rendered alpha
-mask. Landmarks use the same normalization. Visibility is always `2`.
+mask. Landmarks use the same normalization. Visibility is always `2` (visible / labeled
+in YOLO pose terms).
+
+### Landmark index (`kpt` id)
+
+Each label file has one line per object. After the class id and bbox (5 values), landmarks
+appear as triplets `(x, y, visibility)` in **alphabetical order by GLB EMPTY name**.
+Index `k` (0–16) is landmark `k` in the table below — the `k`th triplet in the line.
+
+| Index | GLB EMPTY name | Label triplet position (1-based field #) |
+|------:|----------------|------------------------------------------|
+| 0 | `back-center` | fields 6–8 (`x`, `y`, `v`) |
+| 1 | `back-left-center` | fields 9–11 |
+| 2 | `back-right-center` | fields 12–14 |
+| 3 | `front-center` | fields 15–17 |
+| 4 | `front-left-center` | fields 18–20 |
+| 5 | `front-right-center` | fields 21–23 |
+| 6 | `left-center` | fields 24–26 |
+| 7 | `right-center` | fields 27–29 |
+| 8 | `top-back-center` | fields 30–32 |
+| 9 | `top-back-left` | fields 33–35 |
+| 10 | `top-back-right` | fields 36–38 |
+| 11 | `top-center` | fields 39–41 |
+| 12 | `top-front-center` | fields 42–44 |
+| 13 | `top-front-left` | fields 45–47 |
+| 14 | `top-front-right` | fields 48–50 |
+| 15 | `top-left-center` | fields 51–53 |
+| 16 | `top-right-center` | fields 54–56 |
+
+For zero-based parsing: landmark index `k` starts at token `5 + 3*k` (`x`), then `y`, then
+`visibility`.
+
+Example (truncated) — index 0 is `back-center` at `(x1, y1)`, index 3 is `front-center`
+at `(x4, y4)`:
+
+```text
+0 0.50 0.50 0.20 0.30  x1 y1 2  ...  x4 y4 2  ...
+  ^class  ^bbox (cx cy w h)  ^kpt0      ^kpt3
+```
+
+The canonical name list is `NEXPLAYGROUND_LANDMARK_NAMES` in `common.py` and must match
+the EMPTY objects in `model/nexplayground.glb`.
 
 ## Coordinate conventions
 
@@ -97,8 +138,8 @@ mask. Landmarks use the same normalization. Visibility is always `2`.
 - The nexplayground is placed in front of the camera at negative world Z.
 - Each sample uses a uniformly random 3D orientation (uniform quaternion on SO(3)).
 - Landmarks are EMPTY objects embedded in `model/nexplayground.glb`. After import,
-  all meshes are joined and landmarks are parented to the joined mesh. Landmark
-  order in labels is alphabetical by empty name (17 landmarks total).
+  all meshes are joined and landmarks are parented to the joined mesh. Label order is
+  alphabetical by empty name; see **Landmark index** above for the id → name mapping.
 - YOLO class name is `nexplayground` (class id 0).
 
 ## Scale (`--scale-min` / `--scale-max`)
@@ -115,12 +156,17 @@ The generator binary-searches Blender object scale to hit that screen size.
 - Background images are sampled uniformly with replacement from `bg/**/*.jpg|jpeg|png`.
 - Background resolution and aspect ratio are preserved; composited output is JPEG
   quality 95.
-- The GLB keeps its Principled/material shaders. Each sample adds one SUN light
+- The GLB keeps its Principled/material shaders by default. Each sample adds one SUN light
   with a uniformly random direction over the full sphere, energy
   (`--light-energy-min` / `--light-energy-max`, default 0.5–3.0), color temperature
   (`--light-temperature-min` / `--light-temperature-max`, default 3000–7500 K), and
   scene exposure (`--exposure-min` / `--exposure-max`, default -1.0–1.0). Cast shadows
   stay disabled; there is no ground/receiving plane.
+- Pass `--unlit` for the legacy render path: Principled materials are converted to
+  emission shaders (base color drives emitted color) and no SUN light is added.
+- Pass `--mixed` to render each sample twice (lit + unlit foreground) and blend the
+  two passes 50/50 before compositing over the background. Mutually exclusive with
+  `--unlit`.
 - Exposure is applied only during the Blender foreground render. Background photos
   are composited afterward and are not exposure-adjusted.
 - The nexplayground is rendered with a transparent film (PNG/RGBA) and alpha-composited over the

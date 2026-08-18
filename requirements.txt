@@ -1,0 +1,2 @@
+# Optional: PNG output from vis_labels.py (HTML fallback without it)
+pillow>=10.0

@@ -29,6 +29,7 @@ from common import (
     composite_rgba_over_rgb,
     format_yolo_pose_label,
     list_backgrounds,
+    mix_rgba,
     rotation_from_neg_z_to_direction,
     sample_uniform_direction,
     sample_uniform_orientation,
@@ -66,6 +67,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--exposure-max", type=float, default=1.0)
     parser.add_argument("--light-temperature-min", type=float, default=3000.0)
     parser.add_argument("--light-temperature-max", type=float, default=7500.0)
+    parser.add_argument(
+        "--unlit",
+        action="store_true",
+        help="Legacy render: convert materials to emission and skip the SUN light",
+    )
+    parser.add_argument(
+        "--mixed",
+        action="store_true",
+        help="Render lit and unlit foregrounds and blend them 50/50 before compositing",
+    )
     return parser.parse_args(argv)
 
 
@@ -117,6 +128,51 @@ def local_mesh_extent(mesh: bpy.types.Object) -> float:
         for i in range(3)
     ]
     return max(extents)
+
+
+def ensure_emission_fallback() -> None:
+    for material in bpy.data.materials:
+        if not material.use_nodes or material.node_tree is None:
+            continue
+        nodes = material.node_tree.nodes
+        links = material.node_tree.links
+        principled = nodes.get("Principled BSDF")
+        output = nodes.get("Material Output")
+        if principled is None or output is None or nodes.get("UnlitEmission") is not None:
+            continue
+        emission = nodes.new("ShaderNodeEmission")
+        emission.name = "UnlitEmission"
+        emission.inputs["Strength"].default_value = 1.0
+        base_input = principled.inputs["Base Color"]
+        if base_input.is_linked:
+            links.new(base_input.links[0].from_socket, emission.inputs["Color"])
+        else:
+            emission.inputs["Color"].default_value = base_input.default_value
+
+
+def set_surface_shader(unlit: bool) -> None:
+    for material in bpy.data.materials:
+        if not material.use_nodes or material.node_tree is None:
+            continue
+        nodes = material.node_tree.nodes
+        links = material.node_tree.links
+        principled = nodes.get("Principled BSDF")
+        emission = nodes.get("UnlitEmission")
+        output = nodes.get("Material Output")
+        if output is None:
+            continue
+        surface = output.inputs["Surface"]
+        while surface.is_linked:
+            links.remove(surface.links[0])
+        if unlit and emission is not None:
+            links.new(emission.outputs["Emission"], surface)
+        elif principled is not None:
+            links.new(principled.outputs["BSDF"], surface)
+
+
+def make_materials_unlit() -> None:
+    ensure_emission_fallback()
+    set_surface_shader(True)
 
 
 def setup_sun_light() -> bpy.types.Object:
@@ -507,6 +563,8 @@ def ensure_output_dirs(output_dir: Path) -> None:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+    if args.unlit and args.mixed:
+        raise SystemExit("--unlit and --mixed are mutually exclusive")
     validate_generation_args(
         count=args.count,
         val_fraction=args.val_fraction,
@@ -529,8 +587,12 @@ def main(argv: list[str]) -> int:
     imported = import_model(args.model.resolve())
     mesh = imported.mesh
     landmarks = imported.landmarks
+    if args.unlit or args.mixed:
+        ensure_emission_fallback()
+    if args.unlit:
+        set_surface_shader(True)
     camera = setup_camera()
-    sun = setup_sun_light()
+    sun = None if args.unlit else setup_sun_light()
     scene = bpy.context.scene
 
     ensure_output_dirs(args.output.resolve())
@@ -574,18 +636,44 @@ def main(argv: list[str]) -> int:
 
         location, rotation, scale = placement
         set_subject_transform(mesh, location, rotation, scale)
-        apply_sample_lighting(
-            rng,
-            scene,
-            sun,
-            light_energy_min=args.light_energy_min,
-            light_energy_max=args.light_energy_max,
-            exposure_min=args.exposure_min,
-            exposure_max=args.exposure_max,
-            light_temperature_min=args.light_temperature_min,
-            light_temperature_max=args.light_temperature_max,
-        )
-        foreground = render_foreground(scene)
+        if args.mixed:
+            assert sun is not None
+            apply_sample_lighting(
+                rng,
+                scene,
+                sun,
+                light_energy_min=args.light_energy_min,
+                light_energy_max=args.light_energy_max,
+                exposure_min=args.exposure_min,
+                exposure_max=args.exposure_max,
+                light_temperature_min=args.light_temperature_min,
+                light_temperature_max=args.light_temperature_max,
+            )
+            set_surface_shader(False)
+            lit_foreground = render_foreground(scene)
+            scene.view_settings.exposure = 0.0
+            sun.hide_render = True
+            set_surface_shader(True)
+            unlit_foreground = render_foreground(scene)
+            sun.hide_render = False
+            foreground = mix_rgba(lit_foreground, unlit_foreground, width, height)
+        elif args.unlit:
+            scene.view_settings.exposure = 0.0
+            foreground = render_foreground(scene)
+        else:
+            assert sun is not None
+            apply_sample_lighting(
+                rng,
+                scene,
+                sun,
+                light_energy_min=args.light_energy_min,
+                light_energy_max=args.light_energy_max,
+                exposure_min=args.exposure_min,
+                exposure_max=args.exposure_max,
+                light_temperature_min=args.light_temperature_min,
+                light_temperature_max=args.light_temperature_max,
+            )
+            foreground = render_foreground(scene)
         mask_bbox = alpha_mask_bbox(foreground, width, height)
         if mask_bbox is None:
             raise SystemExit(f"Rendered sample {index} has empty alpha mask")
